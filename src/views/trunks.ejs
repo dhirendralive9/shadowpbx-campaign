@@ -190,6 +190,7 @@ document.addEventListener('DOMContentLoaded', function(){
 /* What each provider publishes for inbound (origination) signalling. Sources:
    Twilio  twilio.com/docs/sip-trunking/ip-addresses (regional signalling /30s)
    Telnyx  sip.telnyx.com (US, EU, AU, CA proxies)
+   Bird    docs.bird.com: EU/US/APAC POP signalling IPs + legacy US servers
    SignalWire publishes no IP list -- resolve sip.signalwire.com.
    Re-check these against the provider's page if calls are refused. */
 var PRESETS = {
@@ -201,8 +202,8 @@ var PRESETS = {
     note: 'Telnyx: use an IP or FQDN connection pointed at this server, with the destination number in +E.164. These are the US, EU, AU and CA proxies from sip.telnyx.com.' },
   signalwire: { sources: 'sip.signalwire.com', host: '', register: false, numberFormat: 'e164',
     note: 'SignalWire publishes no fixed IPs; the hostname is resolved by Asterisk and refreshed every six hours.' },
-  bird: { sources: '', host: '', register: false, numberFormat: 'e164',
-    note: 'Bird does not accept SIP registration. Paste the signalling IPs from Bird\'s “IP whitelist for voice calls” page into Inbound sources.' },
+  bird: { sources: '35.205.0.36, 35.227.0.132, 35.234.192.68, 35.231.33.27, 35.196.4.32', host: '', register: false, numberFormat: 'e164',
+    note: 'Bird (MessageBird) signalling from its EU, US and APAC POPs, plus its older US servers (docs.bird.com, IP whitelist for voice calls). Bird does not accept SIP registration. Its audio comes from 35.205.0.46-55 / 35.227.0.142-151, inside the RTP range that is already open.' },
   vonage: { sources: '', host: '', register: false, numberFormat: 'e164',
     note: 'Paste the SIP trunking IPs from Vonage\'s firewall article (their 216.147.x.x signalling addresses) into Inbound sources.' },
   sipup: { sources: '', host: 'sip.sipup.org', register: true, numberFormat: 'plain',

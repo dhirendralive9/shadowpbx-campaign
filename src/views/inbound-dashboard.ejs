@@ -54,7 +54,7 @@ var t = live.today, a = live.asterisk || {};
 <div class="section" style="margin-top:20px">
   <div class="sec-head"><div class="sec-title">Recent calls</div><a class="sec-link" href="/inbound/cdr">All call records</a></div>
   <div class="card">
-    <table class="tbl"><thead><tr><th>When</th><th>From</th><th>To</th><th>Route</th><th>Status</th><th>Answered by</th><th>Length</th><th></th></tr></thead>
+    <table class="tbl"><thead><tr><th>When</th><th>From</th><th>To</th><th>Route</th><th>Status</th><th>Answered by</th><th>Talk</th><th>Length</th><th></th></tr></thead>
     <tbody id="recent-body"></tbody></table>
     <div class="empty" id="recent-empty" style="display:none">No inbound calls yet.</div>
   </div>
@@ -94,7 +94,7 @@ function render(d){
   rows('recent-body', 'recent-empty', d.recent, function(c){
     return '<tr><td class="mono" style="font-size:11px">'+new Date(c.at).toLocaleString('en-GB')+'</td><td class="mono">'+escHtml(c.phone||'unknown')+
       '</td><td class="mono">'+escHtml(c.did||'')+'</td><td>'+escHtml(c.campaignName)+'</td><td><span class="pill '+(PILL[c.status]||'p-gray')+'" title="'+escHtml(c.result)+'">'+escHtml(c.outcomeLabel)+
-      '</span></td><td>'+escHtml(c.server||'')+'</td><td class="mono">'+dur(c.totalSeconds)+'</td><td>'+
+      '</span></td><td>'+escHtml(c.server||'')+'</td><td class="mono">'+(c.talkSeconds?dur(c.talkSeconds):'—')+'</td><td class="mono">'+dur(c.totalSeconds)+'</td><td>'+
       (c.recording?'<a class="btn btn-sm" target="_blank" href="/recordings/'+escHtml(c.recording)+'">Play</a>':'')+'</td></tr>'; });
 }
 render(LIVE);

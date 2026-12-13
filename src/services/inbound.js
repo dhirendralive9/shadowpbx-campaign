@@ -525,6 +525,23 @@ async function handle(event, channel, client) {
   } : null;
   const open = isOpen(rule);
 
+  // Registered before the job starts, so a caller who hangs up in the first
+  // instant is still seen. endCall() sets endedAt; onFinish sets the job.
+  const pending = { job: null, endedAt: null, written: false };
+  const entry = { ruleId: rule.id, ruleName: rule.name, caller, did, startedAt: Date.now(),
+    jobId: null, fastlane: (rule.fastlane || []).map((t) => t.serverId),
+    onEnd: () => { pending.endedAt = Date.now(); writeWhenDone(); } };
+  liveMap.set(channel.id, entry);
+  // Never lose a record: if the hang-up is somehow never seen, write it
+  // anyway four hours after the job ended (the sweeper makes this rare).
+  const safety = setInterval(() => {
+    if (pending.written) return clearInterval(safety);
+    if (pending.job && Date.now() - (pending.job.finishedAt || 0) > 4 * 3600000) {
+      pending.endedAt = Date.now(); writeWhenDone(); clearInterval(safety);
+    }
+  }, 600000);
+  if (safety.unref) safety.unref();
+
   const job = testcall.adoptInbound({
     number: caller,
     did,
@@ -545,7 +562,27 @@ async function handle(event, channel, client) {
       backupServerId: rule.backupServerId, voicemail: rule.voicemail,
       voicemailAudio: rule.voicemailAudio, voicemailMaxSeconds: rule.voicemailMaxSeconds,
     } : null),
+    // The record is written when the CALL ends, not when the job does: the job
+    // finishes the moment an agent is bridged, and writing then recorded a
+    // 40-second conversation as 5 seconds. Both have to have happened.
     onFinish: (j) => {
+      pending.job = j;
+      writeWhenDone();
+      // The job is over but the hang-up has not been seen: ask Asterisk in a
+      // moment rather than leaving the record to the 5-second sweeper.
+      if (!pending.endedAt) {
+        setTimeout(() => testcall.channelGone(channel.id)
+          .then((g) => { if (g === true) endCall(channel.id); }).catch(() => {}), 1000);
+      }
+    },
+  }, channel, client);
+  entry.jobId = job.id;
+
+  function writeWhenDone() {
+    if (pending.written || !pending.job || !pending.endedAt) return;
+    pending.written = true;
+    const j = pending.job;
+    {
       const p = (j.path || []).join(' > ');
       const outcome = /^Answer failed/.test(j.result || '') ? 'failed'
         : j.ok && j.state === 'done' && /transfer/.test(p) && !/voicemail/.test(p)
@@ -557,22 +594,21 @@ async function handle(event, channel, client) {
         : /optout/.test(p) ? 'opted-out'
         : (j.digits && j.digits.length) ? 'menu-ended'
         : 'no-keypress';
-      const end = j.finishedAt || Date.now();
+      const end = Math.max(pending.endedAt, j.finishedAt || 0);
       calls.record({
         startedAt: new Date(j.startedAt).toISOString(), endedAt: new Date(end).toISOString(),
         campaignId: logId(rule.id), campaignName: rule.name,
         phone: caller, did, direction: 'inbound', outcome,
         connected: true, heardAudio: !!j.heardAudio, transferred: outcome === 'transferred',
-        digits: j.digits || [], talkSeconds: (end - j.startedAt) / 1000,
+        // Talk: from the agent answering to the hang-up. Total: the whole call.
+        digits: j.digits || [], talkSeconds: j.bridgedAt ? (end - j.bridgedAt) / 1000 : 0,
         totalSeconds: (end - j.startedAt) / 1000,
         trunk: trunk ? trunk.name : endpoint, server: j.transferredTo || '',
         serverId: j.transferredServerId || '',
         result: j.result || '', path: j.path || [], jobId: j.id, recording: j.recording || '',
       });
-    },
-  }, channel, client);
-  liveMap.set(channel.id, { ruleId: rule.id, ruleName: rule.name, caller, did,
-    startedAt: Date.now(), jobId: job.id, fastlane: (rule.fastlane || []).map((t) => t.serverId) });
+    }
+  }
   require('./bus').emit('inbound');
   console.log(`[inbound] ${caller || '?'} -> ${did} matched "${rule.name}" (job ${job.id})`);
   return job;
@@ -586,7 +622,11 @@ function endCall(channelId) {
   const c = liveMap.get(channelId);
   for (const [, set] of active) set.delete(channelId);
   for (const [, set] of onServer) set.delete(channelId);
-  if (c) { liveMap.delete(channelId); require('./bus').emit('inbound'); }
+  if (c) {
+    liveMap.delete(channelId);
+    if (c.onEnd) c.onEnd();                       // write the call record, now that it is over
+    require('./bus').emit('inbound');
+  }
 }
 
 /**
@@ -698,7 +738,7 @@ function summarize(rows) {
   for (const r of rows) {
     const st = r.status || statusOf(r.outcome);
     out[st] = (out[st] || 0) + 1;
-    if (st === 'attended') out.talkSeconds += r.totalSeconds || 0;
+    if (st === 'attended') out.talkSeconds += r.talkSeconds || 0;
   }
   out.answerRate = (out.total - out.refused) ? Math.round(100 * out.attended / (out.total - out.refused)) : 0;
   return out;

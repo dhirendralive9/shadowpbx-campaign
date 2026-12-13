@@ -68,7 +68,7 @@ var pageLink = function(p){ return '/inbound/cdr?' + query + (query ? '&' : '') 
       <div class="empty">No calls match these filters.</div>
     <% } else { %>
     <table class="tbl"><thead><tr>
-      <th>When</th><th>From</th><th>To</th><th>Route</th><th>Status</th><th>Keys</th><th>Answered by</th><th>Length</th><th>Detail</th><th></th>
+      <th>When</th><th>From</th><th>To</th><th>Route</th><th>Status</th><th>Keys</th><th>Answered by</th><th>Talk</th><th>Length</th><th>Detail</th><th></th>
     </tr></thead><tbody>
     <% rows.forEach(function(c){ %>
       <tr>
@@ -79,6 +79,7 @@ var pageLink = function(p){ return '/inbound/cdr?' + query + (query ? '&' : '') 
         <td><span class="pill <%= PILL[c.status] || 'p-gray' %>"><%= c.outcomeLabel %></span></td>
         <td class="mono"><%= c.digits %></td>
         <td><%= c.server %></td>
+        <td class="mono"><%= c.talkSeconds ? dur(c.talkSeconds) : '—' %></td>
         <td class="mono"><%= dur(c.totalSeconds) %></td>
         <td class="muted" style="font-size:11px;max-width:320px"><%= c.result %></td>
         <td><% if (c.recording) { %><a class="btn btn-sm" href="/recordings/<%= c.recording %>" target="_blank">Play</a><% } %></td>

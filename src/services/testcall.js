@@ -658,6 +658,7 @@ async function doTransfer(job, channel, client, key) {
           agentChan.once('ChannelDestroyed', () => teardown('Agent'));
           agentChan.once('StasisEnd', () => teardown('Agent'));
           agentUp = true;
+          job.bridgedAt = Date.now();             // talk time starts here
           job.transferredTo = target.name || target.routeNumber;
           job.transferredServerId = target.serverId || '';
           log(job, `Agent answered${backup ? ' on the backup' : ''} — legs bridged`, 'bridged');

@@ -28,9 +28,9 @@ function fmtDur(s){ s = Math.round(s || 0); return s >= 60 ? Math.floor(s/60) + 
       In your provider's portal, send each number to
       <span class="mono"><%= sipIp ? 'sip:<number>@' + sipIp + ':5060' : 'sip:<number>@<this server’s public IP>:5060' %></span>
       (Twilio calls this the <em>Origination URI</em>, Telnyx an <em>IP connection</em>, SignalWire a
-      <em>SIP endpoint / forwarding address</em>). Then on the <a href="/trunks">Trunks</a> tab, add or edit
-      that provider's trunk and fill in <strong>Inbound sources</strong> — calls from anywhere else are
-      refused before they reach a rule. Allow UDP 5060 and your RTP range from the provider in the firewall.
+      <em>SIP endpoint / forwarding address</em>, Bird a <em>SIP forward</em>). Then add the number below with its
+      <strong>provider</strong> — that fills in the provider's IPs, and saving lets them in, in Asterisk and in the
+      firewall. Nothing else to set up.
       <% if (!sipIp) { %><br><strong>Could not detect a public IP</strong> — set <span class="mono">PUBLIC_IP</span> in .env.<% } %>
     </div>
   </div>
@@ -40,7 +40,7 @@ function fmtDur(s){ s = Math.round(s || 0); return s >= 60 ? Math.floor(s/60) + 
       <div class="empty">No inbound numbers yet. Add one below.</div>
     <% } else { %>
     <table class="tbl"><thead><tr>
-      <th>Name</th><th>Number</th><th>Trunk</th><th>What callers get</th><th>Hours</th><th>Lines</th><th></th>
+      <th>Name</th><th>Number</th><th>From</th><th>What callers get</th><th>Hours</th><th>Lines</th><th></th>
     </tr></thead><tbody>
     <% rules.forEach(function(r){
          var fl = flows.find(function(f){ return f.id === r.flowId; }); %>
@@ -49,7 +49,10 @@ function fmtDur(s){ s = Math.round(s || 0); return s >= 60 ? Math.floor(s/60) + 
           <% if (!r.enabled) { %><span class="pill p-gray">disabled</span><% } %>
           <% if (r.record) { %><span class="pill p-warn" title="Calls on this number are recorded">rec</span><% } %></td>
         <td class="mono"><%= r.number || 'any number' %></td>
-        <td><%= r.trunkId ? (nameOf(trunks, r.trunkId) || 'deleted trunk') : 'any' %></td>
+        <td><% var nSrc = (r.sources || '').split(',').filter(function(x){ return x.trim(); }).length; %>
+          <%= (providers[r.provider] && r.provider !== 'other') ? providers[r.provider].label : (nSrc ? 'Provider' : '') %>
+          <div class="muted" style="font-size:10px" title="<%= r.sources || '' %>">
+            <%= nSrc ? nSrc + ' IP' + (nSrc === 1 ? '' : 's') : '' %><%= nSrc && r.trunkId ? ' · ' : '' %><%= r.trunkId ? 'trunk ' + (nameOf(trunks, r.trunkId) || 'deleted') : '' %><%= !nSrc && !r.trunkId ? 'any source' : '' %></div></td>
         <td style="font-size:12px">
           <% if (r.action === 'ivr') { %>IVR: <strong><%= fl ? fl.name : 'flow deleted' %></strong>
             <div class="muted" style="font-size:11px">default server <%= nameOf(settings.servers || [], r.serverId) || 'none' %></div>
@@ -100,14 +103,29 @@ function fmtDur(s){ s = Math.round(s || 0); return s >= 60 ? Math.floor(s/60) + 
           <input type="hidden" name="anyNumber" value="false">
           <label class="muted" style="display:flex;gap:6px;align-items:center;font-size:11px;margin-top:4px">
             <input type="checkbox" name="anyNumber" id="in-any" value="true" <%= editing && !e.number ? 'checked' : '' %>>
-            Any number on the trunk below (catch-all)</label></div>
-        <div class="form-group"><label class="form-label">Arrives on trunk</label>
+            Any number from this provider (catch-all)</label></div>
+        <div class="form-group"><label class="form-label">Provider</label>
+          <select class="form-select" name="provider" id="in-provider" onchange="applyProvider(this.value)">
+            <% Object.keys(providers).forEach(function(k){ %>
+              <option value="<%= k %>" <%= (e.provider || 'other') === k ? 'selected' : '' %>><%= providers[k].label %></option>
+            <% }) %></select>
+          <span class="muted" style="font-size:11px" id="in-provider-note"><%= (providers[e.provider] || providers.other).note %></span></div>
+      </div>
+      <div class="grid-3">
+        <div class="form-group" style="grid-column:span 2"><label class="form-label">Provider IPs</label>
+          <textarea class="form-input mono" name="sources" id="in-sources" rows="2"
+                    placeholder="35.227.0.132, 18.202.63.25 — or a range like 54.172.60.0/30, or a hostname"><%= e.sources || '' %></textarea>
+          <span class="muted" style="font-size:11px">Where this provider's calls come from. Saving tells Asterisk to accept
+            them and opens UDP 5060 for them in the firewall (if it is on). Calls to this number from any other
+            address are refused — and the call list below shows the address, so a missing one is easy to add.</span></div>
+        <div class="form-group"><label class="form-label">Or arrives on a trunk <span class="muted">(optional)</span></label>
           <select class="form-select" name="trunkId">
-            <option value="">Any trunk</option>
+            <option value="">— none —</option>
             <% trunks.forEach(function(t){ %>
               <option value="<%= t.id %>" <%= e.trunkId === t.id ? 'selected' : '' %>><%= t.name %></option>
             <% }) %></select>
-          <span class="muted" style="font-size:11px">Pin it when two providers could deliver the same number.</span></div>
+          <span class="muted" style="font-size:11px">For a registration-based provider (like SIPUP), whose calls come
+            back over the trunk's registration rather than from fixed IPs.</span></div>
       </div>
 
       <div class="form-label" style="margin-top:12px">What callers get</div>
@@ -244,6 +262,13 @@ function fmtDur(s){ s = Math.round(s || 0); return s >= 60 ? Math.floor(s/60) + 
 </div>
 
 <script>
+var PROVIDERS = <%- safeJson(providers) %>;
+function applyProvider(name){
+  var p = PROVIDERS[name] || PROVIDERS.other, box = document.getElementById('in-sources');
+  document.getElementById('in-provider-note').textContent = p.note;
+  if (p.sources && (!box.value.trim() || confirm('Replace the IPs with ' + p.label + '\'s published list?')))
+    box.value = p.sources;
+}
 function syncForm(){
   var a = document.getElementById('in-action').value;
   document.querySelectorAll('[data-for="ivr"]').forEach(function(el){ el.style.display = a === 'ivr' ? '' : 'none'; });

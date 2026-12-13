@@ -460,26 +460,26 @@ address). Twilio: the Elastic SIP Trunk's *Origination URI*. Telnyx: an IP or
 FQDN connection, destination number in +E.164. SignalWire: forward the number
 to that SIP address.
 
-**2. Tell Asterisk the provider is allowed in.** Trunks tab → add or edit the
-provider's trunk → **Inbound sources**. Picking the provider fills in what it
-publishes:
+**2. Add the number on the Inbound tab, with its provider.** Picking the
+provider fills in the IPs its calls come from. Twilio, Telnyx, SignalWire and
+Bird are preset; for any other provider, paste the addresses from its docs.
+Saving does the rest:
 
-| Provider   | Inbound sources                                                       |
-|------------|-----------------------------------------------------------------------|
-| Twilio     | its 8 regional signalling /30s (twilio.com/docs/sip-trunking/ip-addresses); media from 168.86.128.0/18 |
-| Telnyx     | US/EU/AU/CA proxy IPs from sip.telnyx.com                             |
-| SignalWire | `sip.signalwire.com` — no fixed IPs; the hostname is re-resolved every 6 h |
-| Bird, Vonage, others | paste the signalling IPs from the provider's docs           |
-| Registration-based (SIPUP) | nothing extra: calls come back over the registration |
+- Asterisk accepts calls from those IPs (a shared `inbound-dids` endpoint;
+  `asterisk -rx "pjsip show identifies"` lists it);
+- the firewall opens UDP 5060 for them, if ufw is on;
+- the number only accepts calls from its own provider's IPs.
 
-A trunk can be inbound-only: leave SIP host and username blank and fill in
-just the sources. Calls from anywhere else are refused before they reach a rule.
+A refused call shows in the Inbound tab's call list with the address it came
+from. That is how a provider IP missing from its docs shows up: Bird delivers
+from 18.202.63.25, which is not on its published list. Add it to the number's
+IPs and save.
 
-**Firewall:** UDP 5060 from the provider and the RTP range (`rtp.conf`,
-10000–20000 by default) must be open. Settings → Firewall lists exactly which
-rules are missing for your trunks and opens them.
+Registration-based providers (SIPUP) have no fixed IPs: add them as a trunk and
+pick it under *Or arrives on a trunk*. Trunk *Inbound sources* still work as
+before, for a provider you also call out through.
 
-**3. Add the number** on the Inbound tab:
+**3. What the number does:**
 
 - **Play an IVR flow**: any flow. Keys go to their own department/server; keys
   with none go to the rule's default server.

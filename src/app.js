@@ -162,6 +162,7 @@ function base(req, extra = {}) {
     user: req.session.user, role: 'admin',
     settings: s, missing: store.validate(s),
     flash: req.query.msg || null, flashErr: req.query.err || null,
+    providers: require('./services/providers').PROVIDERS,
     ...extra,
   };
 }
@@ -667,19 +668,35 @@ app.get('/inbound', auth, (req, res) => {
     open: Object.fromEntries(rules.map((r) => [r.id, inbound.isOpen(r)])),
   }));
 });
-app.post('/inbound/save', auth, (req, res) => {
+app.post('/inbound/save', auth, async (req, res) => {
   const r = inbound.save(req.body);
   if (!r.ok && req.body.id) {
     return res.redirect(`/inbound?edit=${encodeURIComponent(req.body.id)}&err=${encodeURIComponent(r.error)}`);
   }
-  res.redirect(back('/inbound', r));
+  if (!r.ok) return res.redirect(back('/inbound', r));
+  // The provider IPs on this number become Asterisk's to accept...
+  const a = await asterisk.applySettings(store.load());
+  let msg = r.message + (a.ok ? ' Asterisk will accept calls from its provider IPs.' : ` ${a.message}`);
+  // ...and the firewall's to let through, when it is on.
+  if (r.sources && r.sources.length) {
+    const f = await firewall.openSources(r.sources, (req.body.name || 'inbound').trim(), fwCtx(req))
+      .catch((e) => ({ added: [], failed: [e.message] }));
+    if (f.added.length) msg += ` Firewall opened for ${f.added.join(', ')}.`;
+    if (f.failed.length) msg += ` Firewall could not open: ${f.failed.join('; ')}.`;
+  }
+  res.redirect(back('/inbound', { ok: true, message: msg }));
 });
 app.post('/inbound/:id/enable', auth, (req, res) =>
   res.redirect(back('/inbound', inbound.setEnabled(req.params.id, true))));
 app.post('/inbound/:id/disable', auth, (req, res) =>
   res.redirect(back('/inbound', inbound.setEnabled(req.params.id, false))));
-app.post('/inbound/:id/delete', auth, (req, res) =>
-  res.redirect(back('/inbound', inbound.remove(req.params.id))));
+app.post('/inbound/:id/delete', auth, async (req, res) => {
+  const r = inbound.remove(req.params.id);
+  // Its IPs leave Asterisk's accept list (unless another number uses them).
+  // Firewall rules are left alone: another number or trunk may rely on them.
+  if (r.ok) await asterisk.applySettings(store.load()).catch(() => {});
+  res.redirect(back('/inbound', r));
+});
 app.get('/inbound/:id/calls.csv', auth, (req, res) => {
   const id = req.params.id === 'unmatched' ? null : req.params.id;
   if (id && !inbound.get(id)) return res.status(404).send('not found');
@@ -1041,7 +1058,8 @@ setTimeout(() => {
 }, 5000).unref();
 setInterval(() => {
   const s = store.load();
-  const named = (s.trunks || []).some((t) => store.sourcesOf(t.matchIps).some((x) => /[a-z]/i.test(x) && !x.includes(':')));
+  const named = (s.trunks || []).map((t) => t.matchIps).concat(inbound.allSources())
+    .some((v) => store.sourcesOf(v).some((x) => /[a-z]/i.test(x) && !x.includes(':')));
   if (named) asterisk.applySettings(s).catch(() => {});
   // A hostname's addresses change (that is why it was re-resolved above); keep
   // the firewall in step, if asked. Adds only -- nothing is ever removed here.

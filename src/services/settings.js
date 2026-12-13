@@ -351,5 +351,5 @@ module.exports = {
   load, persist, validate, activeTrunk, activeServer,
   saveTrunk, deleteTrunk, setActiveTrunk,
   saveServer, deleteServer, setActiveServer, regenerateRoute,
-  saveIvr, saveFirewallPrefs, DEFAULTS, FILE, newId, sourcesOf, PROVIDERS,
+  saveIvr, saveFirewallPrefs, DEFAULTS, FILE, newId, sourcesOf, PROVIDERS, SOURCE,
 };

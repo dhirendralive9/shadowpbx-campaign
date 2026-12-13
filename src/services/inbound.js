@@ -17,6 +17,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const dns = require('dns').promises;
 
 const DIR = process.env.CAMPAIGNS_DIR || path.join(__dirname, '../../data');
 const FILE = path.join(DIR, 'inbound.json');
@@ -60,6 +61,17 @@ function save(data) {
     return { ok: false, error: 'Enter the number (DID), or tick "any number on this trunk".' };
   }
   if (number && number.length < 3) return { ok: false, error: 'That number is too short.' };
+  const store = require('./settings');
+  const { PROVIDERS } = require('./providers');
+  const sources = store.sourcesOf(data.sources);
+  for (const src of sources) {
+    if (!store.SOURCE.test(src)) return { ok: false, error: `"${src}" is not an IP address, CIDR range or hostname.` };
+  }
+  const trunkId = String(data.trunkId || '').trim();
+  if (!sources.length && !trunkId) {
+    return { ok: false, error: 'Add the IPs your provider sends calls from (pick the provider to fill them in), '
+      + 'or the trunk the number arrives on — otherwise the server refuses its calls.' };
+  }
   const action = data.action === 'forward' ? 'forward' : 'ivr';
   if (action === 'ivr' && !data.flowId) return { ok: false, error: 'Pick the IVR flow callers should hear.' };
   if (action === 'forward' && !data.serverId) return { ok: false, error: 'Pick the server to forward to.' };
@@ -73,7 +85,12 @@ function save(data) {
     number: anyNumber ? '' : number,
     // Which trunk this number arrives on. Blank = any trunk. Needed for
     // "any number" rules, so one provider's catch-all cannot swallow another's.
-    trunkId: String(data.trunkId || '').trim(),
+    trunkId,
+    // Where this number's calls come FROM. Asterisk accepts calls from these
+    // addresses (see renderPjsip, endpoint "inbound-dids"), the firewall is
+    // opened for them, and only calls from them can reach this rule.
+    provider: PROVIDERS[data.provider] ? data.provider : 'other',
+    sources: sources.join(', '),
     enabled: data.enabled === undefined ? true : truthy(data.enabled),
     action,
     flowId: action === 'ivr' ? String(data.flowId || '') : '',
@@ -103,7 +120,7 @@ function save(data) {
 
   // Two rules for the same number on the same trunk can never both win.
   const clash = all.find((r) => r.id !== data.id && r.number === clean.number
-    && (r.trunkId || '') === clean.trunkId);
+    && (r.trunkId || '') === clean.trunkId && (r.sources || '') === clean.sources);
   if (clash) {
     return { ok: false, error: clean.number
       ? `${clean.number} already has a rule ("${clash.name}").`
@@ -114,7 +131,7 @@ function save(data) {
   if (existing) Object.assign(existing, clean, { updatedAt: new Date().toISOString() });
   else all.push({ id: newId(), ...clean, createdAt: new Date().toISOString() });
   writeAll(all);
-  return { ok: true, message: `Saved ${clean.name}.` };
+  return { ok: true, message: `Saved ${clean.name}.`, sources };
 }
 
 function remove(id) {
@@ -142,9 +159,11 @@ function setEnabled(id, on) {
  * then the trunk's "any number" rule. A rule pinned to a trunk only matches
  * calls from that trunk.
  */
-function match(candidates, trunkId, rules = readAll()) {
+function match(candidates, trunkId, rules = readAll(), srcIp = null) {
   const nums = candidates.map(digits).filter(Boolean);
-  const onTrunk = (r) => !r.trunkId || r.trunkId === trunkId;
+  // srcIp null = do not check where the call came from (used to explain a
+  // refusal); '' = unknown, allowed rather than guessed at.
+  const onTrunk = (r) => (!r.trunkId || r.trunkId === trunkId) && (srcIp === null || fromAllowed(r, srcIp));
   let best = null, bestScore = 0;
   for (const r of rules) {
     if (!r.number || !onTrunk(r)) continue;
@@ -161,8 +180,60 @@ function match(candidates, trunkId, rules = readAll()) {
     }
   }
   if (best) return best;
-  return rules.find((r) => !r.number && r.trunkId && r.trunkId === trunkId)
-    || rules.find((r) => !r.number && !r.trunkId) || null;
+  // Catch-alls: pinned to this trunk, then pinned to these sources, then any.
+  return rules.find((r) => !r.number && r.trunkId && onTrunk(r))
+    || rules.find((r) => !r.number && !r.trunkId && r.sources && onTrunk(r))
+    || rules.find((r) => !r.number && !r.trunkId && !r.sources) || null;
+}
+
+// ---------------------------------------------------- where calls come from
+/**
+ * Hostname sources resolved to addresses, kept ten minutes. Asterisk resolves
+ * them itself for its identify match; this copy is only for checking which
+ * rule a call may reach.
+ */
+const dnsCache = new Map();                       // host -> { at, ips }
+const isHost = (s) => /[a-z]/i.test(s) && !s.includes(':');
+async function resolveSources(rules = readAll()) {
+  const store = require('./settings');
+  const hosts = new Set(rules.flatMap((r) => store.sourcesOf(r.sources)).filter(isHost));
+  await Promise.all([...hosts].map(async (h) => {
+    const c = dnsCache.get(h);
+    if (c && Date.now() - c.at < 600000) return;
+    try { dnsCache.set(h, { at: Date.now(), ips: (await dns.lookup(h, { all: true })).map((a) => a.address) }); }
+    catch (e) { if (!c) dnsCache.set(h, { at: Date.now(), ips: [] }); }
+  }));
+}
+const IP4 = /^\d{1,3}(\.\d{1,3}){3}$/;
+const toInt = (ip) => ip.split('.').reduce((n, o) => (n << 8) + +o, 0) >>> 0;
+function covers(src, ip) {
+  if (src === ip) return true;
+  const [net, bits] = src.split('/');
+  if (bits === undefined || !IP4.test(net) || !IP4.test(ip)) return false;
+  const b = +bits;
+  const mask = b === 0 ? 0 : (~0 << (32 - b)) >>> 0;
+  return (toInt(net) & mask) === (toInt(ip) & mask);
+}
+/** May a call from `ip` reach this rule? Rules without sources accept anyone PJSIP let in. */
+function fromAllowed(rule, ip) {
+  const store = require('./settings');
+  const srcs = store.sourcesOf(rule.sources);
+  if (!srcs.length || !ip) return true;
+  return srcs.some((src) => (isHost(src) ? (dnsCache.get(src) || { ips: [] }).ips : [src])
+    .some((x) => covers(x, ip)));
+}
+/** "18.202.63.25:5060", "[2001:db8::1]:5060" -> the address alone. */
+function ipOf(remote) {
+  const v = String(remote || '');
+  const b = /^\[([^\]]+)\]/.exec(v);
+  if (b) return b[1];
+  return v.split(':').length === 2 ? v.split(':')[0] : v;
+}
+
+/** Every source any rule names, for Asterisk's identify and the firewall. */
+function allSources() {
+  const store = require('./settings');
+  return [...new Set(readAll().flatMap((r) => store.sourcesOf(r.sources)))];
 }
 
 /** Is it inside the rule's open hours right now, in the rule's own time zone? */
@@ -212,6 +283,7 @@ async function handle(event, channel, client) {
   const exten = args[1] || '';
   const toUser = args[2] || '';
   const endpoint = args[3] || '';
+  const srcIp = ipOf(args[4]);
   const trunkId = endpoint.startsWith('trunk-') ? endpoint.slice(6) : '';
   const caller = digits((channel.caller && channel.caller.number) || '');
   const s = store.load();
@@ -230,12 +302,20 @@ async function handle(event, channel, client) {
     trunk: trunk ? trunk.name : endpoint, result,
   });
 
-  const rule = match([exten, toUser], trunkId);
+  const rules = readAll();
+  await resolveSources(rules);
+  const rule = match([exten, toUser], trunkId, rules, srcIp);
   if (!rule || !rule.enabled) {
-    console.log(`[inbound] ${caller || '?'} -> ${did || exten || '?'} on ${endpoint}: `
-      + `${rule ? 'rule disabled' : 'no rule'} — rejected`);
-    logRefusal(rule, 'unmatched', rule ? `Rule "${rule.name}" is disabled.`
-      : `No inbound rule for ${did || exten || 'this number'} (request URI "${exten}", To "${toUser}").`);
+    // Say WHY: a number that has a rule but came from the wrong address reads
+    // very differently from a number nobody configured.
+    const byNumber = rule ? null : match([exten, toUser], trunkId, rules, null);
+    const why = rule ? `Rule "${rule.name}" is disabled.`
+      : byNumber ? `"${byNumber.name}" only accepts calls from its provider's IPs, and this one came from `
+        + `${srcIp || 'an unknown address'}. Add ${srcIp || 'it'} to that number's provider IPs if it is genuine.`
+      : `No inbound rule for ${did || exten || 'this number'} (request URI "${exten}", To "${toUser}", `
+        + `from ${srcIp || 'unknown'}).`;
+    console.log(`[inbound] ${caller || '?'} -> ${did || exten || '?'} from ${srcIp || '?'}: ${why}`);
+    logRefusal(rule || byNumber, 'unmatched', why);
     try { await channel.hangup({ reason: 'unallocated' }); } catch (e) {}
     return;
   }
@@ -329,5 +409,5 @@ function recentCalls(n = 100) {
 
 module.exports = {
   list, get, save, remove, setEnabled, match, isOpen, handle, recentCalls,
-  liveCounts, logId, DAYS,
+  liveCounts, logId, DAYS, allSources, resolveSources, fromAllowed, ipOf,
 };

@@ -266,7 +266,12 @@ async function suggestions(settings, ctx = {}, rules = []) {
   out.push({ group: 'Audio', label: 'RTP media (call audio)', from: 'any', port: rtpRange(), proto: 'udp',
     comment: 'RTP media', note: 'Carriers send audio from wide, changing ranges, so this is normally open to all.' });
 
-  for (const t of settings.trunks || []) {
+  // Inbound numbers name their provider's IPs directly; treat each like a trunk.
+  let rules2 = [];
+  try { rules2 = require('./inbound').list(); } catch (e) { rules2 = []; }
+  const origins = (settings.trunks || []).map((t) => ({ name: t.name, host: t.host, matchIps: t.matchIps }))
+    .concat(rules2.filter((r) => r.sources).map((r) => ({ name: `Inbound ${r.name}`, host: '', matchIps: r.sources })));
+  for (const t of origins) {
     const sources = [t.host].concat(st.sourcesOf(t.matchIps)).filter(Boolean);
     for (const src of [...new Set(sources)]) {
       let ips = [];
@@ -299,6 +304,34 @@ function rtpRange() {
   return '10000:20000';
 }
 
+/**
+ * Open SIP (5060/udp) for a list of sources -- IPs, ranges or hostnames,
+ * which are resolved now. Only when the firewall is on: when it is off,
+ * everything is already reachable and adding rules would only clutter it.
+ */
+async function openSources(sources, label, ctx = {}) {
+  const st = await status();
+  if (!st.installed || !st.active) return { added: [], failed: [], skipped: true };
+  const added = [], failed = [];
+  for (const src of sources) {
+    let ips = [];
+    if (validSource(src)) ips = [src];
+    else {
+      try { ips = (await dns.lookup(src, { all: true, family: 4 })).map((a) => a.address); }
+      catch (e) { failed.push(`${src} (could not resolve)`); continue; }
+    }
+    for (const ip of ips) {
+      const covered = st.rules.some((r) => !r.v6 && r.action === 'allow' && portCovers(r.port, '5060')
+        && protoCovers(r.proto, 'udp') && (/^anywhere/i.test(r.from) || r.from === ip || sourceCovers(r.from, ip)));
+      if (covered) continue;
+      const r = await addRule({ action: 'allow', from: ip, port: '5060', proto: 'udp',
+        comment: `SIP ${label}`.replace(/[^A-Za-z0-9 _.,:()\/+-]/g, '').slice(0, 60) }, ctx);
+      (r.ok ? added : failed).push(r.ok ? ip : `${ip} (${r.error})`);
+    }
+  }
+  return { added, failed, skipped: false };
+}
+
 /** Add every missing suggested rule (or just the SIP ones). Never deletes. */
 async function applySuggestions(settings, ctx = {}, onlyGroup = '') {
   const st = await status();
@@ -315,6 +348,6 @@ async function applySuggestions(settings, ctx = {}, onlyGroup = '') {
 }
 
 module.exports = {
-  status, addRule, deleteRule, enable, disable, suggestions, applySuggestions,
+  status, addRule, deleteRule, enable, disable, suggestions, applySuggestions, openSources,
   protectedPorts, parseRules, isOpenFor, validSource, validPort, sshPort,
 };

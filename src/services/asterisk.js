@@ -259,6 +259,36 @@ match = ${Array.from(new Set((outbound ? [esc(t.host)] : []).concat(sources.map(
 `;
   }
 
+  /**
+   * Inbound numbers carry their own provider IPs. One shared endpoint accepts
+   * calls from all of them; the app then checks which number's provider each
+   * call came from. One endpoint, not one per number, because two numbers from
+   * the same provider share IPs and Asterisk can only map an address to one.
+   */
+  let didSources = [];
+  try { didSources = require('./inbound').allSources(); } catch (e) { didSources = []; }
+  if (didSources.length) {
+    out += `
+;---------------- Inbound numbers (provider IPs set on the Inbound tab) ----------------
+[inbound-dids]
+type = endpoint
+transport = transport-udp
+context = from-trunk
+disallow = all
+allow = ulaw,alaw
+dtmf_mode = auto
+direct_media = no
+rtp_symmetric = yes
+force_rport = yes
+rewrite_contact = yes
+
+[inbound-dids]
+type = identify
+endpoint = inbound-dids
+match = ${didSources.map(esc).join(',')}
+`;
+  }
+
   for (const sv of s.servers || []) {
     if (!sv.host) continue;
     const id = `server-${sv.id}`;

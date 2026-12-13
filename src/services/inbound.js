@@ -451,16 +451,13 @@ async function handle(event, channel, client) {
   // finishes the moment the agent is bridged.
   if (!active.has(rule.id)) active.set(rule.id, new Set());
   active.get(rule.id).add(channel.id);
-  channel.once('ChannelDestroyed', () => {
-    const set = active.get(rule.id);
-    if (set) set.delete(channel.id);
-    liveMap.delete(channel.id);
-    // A conversation holds its Fastlane slot until the caller hangs up.
-    for (const t of rule.fastlane || []) {
-      const ss = onServer.get(`${rule.id}:${t.serverId}`);
-      if (ss) ss.delete(channel.id);
-    }
-  });
+  // Gone for good: ChannelDestroyed when ARI delivers it; StasisEnd is checked
+  // (it also fires on the recording hop, when the call is very much alive);
+  // and the sweeper below catches the rest.
+  channel.once('ChannelDestroyed', () => endCall(channel.id));
+  channel.on('StasisEnd', () => setTimeout(() => {
+    require('./testcall').channelGone(channel.id).then((g) => { if (g === true) endCall(channel.id); });
+  }, 1500));
 
   const servers = {};
   for (const sv of s.servers || []) {
@@ -539,10 +536,39 @@ async function handle(event, channel, client) {
     },
   }, channel, client);
   liveMap.set(channel.id, { ruleId: rule.id, ruleName: rule.name, caller, did,
-    startedAt: Date.now(), jobId: job.id });
+    startedAt: Date.now(), jobId: job.id, fastlane: (rule.fastlane || []).map((t) => t.serverId) });
+  require('./bus').emit('inbound');
   console.log(`[inbound] ${caller || '?'} -> ${did} matched "${rule.name}" (job ${job.id})`);
   return job;
 }
+
+/**
+ * A call is over: release its line, its Fastlane slot and its row on the
+ * dashboard. Idempotent -- several signals can report the same hang-up.
+ */
+function endCall(channelId) {
+  const c = liveMap.get(channelId);
+  for (const [, set] of active) set.delete(channelId);
+  for (const [, set] of onServer) set.delete(channelId);
+  if (c) { liveMap.delete(channelId); require('./bus').emit('inbound'); }
+}
+
+/**
+ * Every 5 seconds, ask Asterisk whether each call still shown as live exists.
+ *
+ * A hang-up event is not guaranteed to reach the app (once a channel has
+ * left Stasis, ARI may never send its ChannelDestroyed). Missing one left a
+ * finished call on the dashboard as "Ending" for ever -- and, worse, holding a
+ * Fastlane concurrent-call slot, so that server looked full.
+ */
+const sweeper = setInterval(async () => {
+  if (!liveMap.size) return;
+  const testcall = require('./testcall');
+  for (const id of [...liveMap.keys()]) {
+    if (await testcall.channelGone(id).catch(() => null) === true) endCall(id);
+  }
+}, 5000);
+if (sweeper.unref) sweeper.unref();
 
 // ------------------------------------------------------------- live view
 const STATE_LABEL = {

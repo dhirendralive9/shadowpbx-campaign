@@ -212,7 +212,10 @@ function connect() {
 
 function log(job, text, state) {
   if (job.finished) return;
-  if (state && state !== job.state) { job.state = state; job.stateAt = Date.now(); }
+  if (state && state !== job.state) {
+    job.state = state; job.stateAt = Date.now();
+    if (job.inbound) require('./bus').emit('inbound');
+  }
   job.events.push({ at: Date.now() - job.startedAt, text });
   console.log(`[test ${job.id}] ${text}`);
 }
@@ -226,6 +229,7 @@ function finish(job, ok, result) {
   job.state = 'done';
   job.result = result;
   job.events.push({ at: Date.now() - job.startedAt, text: result });
+  if (job.inbound) require('./bus').emit('inbound');
   console.log(`[test ${job.id}] DONE ok=${ok}: ${result}`);
   if (job.onFinish) {
     // A throwing listener must not take the call handling with it.
@@ -1321,4 +1325,4 @@ function adoptInbound(opts, channel, client) {
   return job;
 }
 
-module.exports = { start, get, hangup, adoptInbound, keepConnected, REC_DIR, dialString };
+module.exports = { start, get, hangup, adoptInbound, keepConnected, channelGone, REC_DIR, dialString };

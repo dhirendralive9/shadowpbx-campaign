@@ -28,7 +28,7 @@ var t = live.today, a = live.asterisk || {};
 
 <div class="section">
   <div class="sec-head"><div class="sec-title">Live calls</div>
-    <span class="muted" style="font-size:11px" id="upd">updates every 3 seconds</span></div>
+    <span class="muted" style="font-size:11px" id="upd">connecting…</span></div>
   <div class="card">
     <table class="tbl"><thead><tr><th>From</th><th>To</th><th>Route</th><th>Now</th><th>Agent</th><th>Keys</th><th>Duration</th></tr></thead>
     <tbody id="live-body"></tbody></table>
@@ -98,14 +98,36 @@ function render(d){
       (c.recording?'<a class="btn btn-sm" target="_blank" href="/recordings/'+escHtml(c.recording)+'">Play</a>':'')+'</td></tr>'; });
 }
 render(LIVE);
-var fails = 0;
+
+/* Live feed: a WebSocket pushes every change as it happens. If it cannot
+   connect (an old proxy, a network that strips upgrades) the page polls
+   instead, and keeps trying the socket every 15 seconds. Durations tick
+   locally between messages. */
+var last = LIVE, pollTimer = null, ws = null, fails = 0;
+function took(d, how){ last = d; render(d); el('upd').textContent = how + ' · ' + new Date(d.at).toLocaleTimeString('en-GB'); }
 function poll(){
   fetch('/api/inbound/live', { credentials:'same-origin' }).then(function(r){ return r.json(); }).then(function(d){
     if (!d.ok) throw new Error(d.error || 'error');
-    fails = 0; render(d); el('upd').textContent = 'updated ' + new Date(d.at).toLocaleTimeString('en-GB');
+    fails = 0; took(d, 'updated (polling)');
   }).catch(function(){ fails++; el('upd').textContent = 'connection lost — retrying'; })
-  .then(function(){ setTimeout(poll, fails ? 6000 : 3000); });
+  .then(function(){ pollTimer = setTimeout(poll, fails ? 6000 : 3000); });
 }
-setTimeout(poll, 3000);
+function connect(){
+  try { ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/inbound'); }
+  catch (e) { ws = null; }
+  if (!ws) { if (!pollTimer) poll(); return; }
+  ws.onopen = function(){ if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; } };
+  ws.onmessage = function(ev){ try { var d = JSON.parse(ev.data); if (d.ok) took(d, 'live'); } catch (e) {} };
+  ws.onclose = function(){ ws = null; if (!pollTimer) poll(); setTimeout(connect, 15000); };
+}
+connect();
+setInterval(function(){
+  if (!last || !last.calls.length) return;
+  last.calls.forEach(function(c){ c.seconds++; });
+  rows('live-body', 'live-empty', last.calls, function(c){
+    return '<tr><td class="mono">'+escHtml(c.caller||'unknown')+'</td><td class="mono">'+escHtml(c.did)+'</td><td>'+escHtml(c.ruleName)+
+      '</td><td><span class="pill '+(c.state==='bridged'?'p-ok':c.state==='voicemail'?'p-warn':'p-gray')+'">'+escHtml(c.stateLabel)+'</span></td><td>'+escHtml(c.agent)+
+      '</td><td class="mono">'+escHtml(c.digits)+'</td><td class="mono">'+dur(c.seconds)+'</td></tr>'; });
+}, 1000);
 </script>
 <%- include('foot') %>

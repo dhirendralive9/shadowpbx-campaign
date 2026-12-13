@@ -129,7 +129,7 @@ app.set('views', path.join(__dirname, 'views'));
 app.use(express.urlencoded({ extended: true }));
 app.use(express.json());
 app.use('/css', express.static(path.join(__dirname, 'public/css')));
-app.use(session({
+const sessionMw = session({
   secret: sessionSecret(),
   name: 'spc.sid',
   resave: false,
@@ -139,7 +139,8 @@ app.use(session({
   // log in.
   cookie: { httpOnly: true, sameSite: 'lax', secure: !!process.env.COOKIE_SECURE,
             maxAge: 12 * 3600 * 1000 },
-}));
+});
+app.use(sessionMw);
 
 // Login captcha (off unless LOGIN_CAPTCHA=on). Mounted before every
 // auth-protected route: the login page needs it before anyone is signed in.
@@ -1141,8 +1142,59 @@ setInterval(() => {
 
 // HOST=127.0.0.1 keeps the UI off the public interface entirely, for when it
 // sits behind a TLS proxy or is reached over a VPN or SSH tunnel.
-app.listen(PORT, process.env.HOST || '0.0.0.0', () => {
+const httpServer = app.listen(PORT, process.env.HOST || '0.0.0.0', () => {
   console.log(`ShadowPBX Campaign UI on http://${process.env.HOST || "0.0.0.0"}:${PORT}  (login: ${ARI_USER})`);
   console.log(`Settings: ${store.FILE}`);
   console.log(`Audio:    ${audio.DIR}`);
 });
+
+// ------------------------------------------------------ live push (WebSocket)
+/**
+ * /ws/inbound: the Inbound dashboard's live feed.
+ *
+ * Pushed the moment a call arrives, changes step or ends (debounced to 250ms
+ * so a burst of changes is one message), and every 5 seconds regardless, so
+ * the day's totals keep moving. The page falls back to polling
+ * /api/inbound/live if the socket cannot connect.
+ *
+ * An upgrade request bypasses every Express middleware, so both checks are
+ * repeated here: the Origin must be this host (a browser always sends it on a
+ * WebSocket, and without the check any site the admin visits could open one
+ * with their cookie), and the session must be logged in.
+ */
+try {
+  const { WebSocketServer } = require('ws');
+  const bus = require('./services/bus');
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 });
+  httpServer.on('upgrade', (req, socket, head) => {
+    const refuse = (code, msg) => { socket.write(`HTTP/1.1 ${code} ${msg}\r\n\r\n`); socket.destroy(); };
+    if (new URL(req.url, 'http://x').pathname !== '/ws/inbound') return refuse(404, 'Not Found');
+    let originHost = '';
+    try { originHost = new URL(req.headers.origin || '').host; } catch (e) { originHost = ''; }
+    if (!originHost || originHost !== req.headers.host) return refuse(403, 'Forbidden');
+    sessionMw(req, {}, () => {
+      if (!req.session || !req.session.user) return refuse(401, 'Unauthorized');
+      wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws));
+    });
+  });
+
+  let pending = null;
+  const send = async (only) => {
+    const targets = only ? [only] : [...wss.clients];
+    if (!targets.length) return;
+    let msg;
+    try { msg = JSON.stringify({ ok: true, ...(await inboundLive()) }); } catch (e) { return; }
+    for (const ws of targets) if (ws.readyState === 1) ws.send(msg);
+  };
+  bus.on('inbound', () => {
+    if (pending || !wss.clients.size) return;
+    pending = setTimeout(() => { pending = null; send(); }, 250);
+  });
+  setInterval(() => { if (wss.clients.size) send(); }, 5000).unref();
+  wss.on('connection', (ws) => {
+    send(ws);
+    ws.on('message', () => {});                 // nothing is accepted from the page
+  });
+} catch (e) {
+  console.error(`Live push disabled (${e.message}); dashboards will poll instead.`);
+}

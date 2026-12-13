@@ -530,6 +530,36 @@ Anything refused here can still be done from a root shell with `ufw`.
 If ufw is not installed: `apt install ufw`. Vultr's cloud firewall (control
 panel) is separate; if one is attached, it must allow the same ports.
 
+## Fastlane (spread one number across several servers)
+
+Action **Fastlane** on an inbound route lists servers, one row each:
+
+| Field | Meaning | Default |
+|---|---|---|
+| Server | the PBX (its route number is dialled) | — |
+| CC | calls ringing or talking on it at once, from this route | 0 = unlimited |
+| Priority | lower goes first; equal priorities share the calls | 1 |
+| Ring (s) | how long to ring it before moving on | 0 = until answered (5 min max) |
+| Daily cap | answered calls per day | 0 = unlimited |
+| Monthly cap | answered calls per calendar month | 0 = unlimited |
+| Forwarding | On/Off without deleting the row | On |
+
+Each call goes to the eligible server with the lowest priority number. Among
+equals, the least loaded wins (live calls relative to CC), then the one that
+has answered fewest today. A server that is off, full, capped, or does not
+answer within its ring time is skipped for the next one. If none is available
+or none answers: voicemail if ticked, otherwise the call ends. The reason
+(which server was full or capped) is in the call record.
+
+Caps count answered calls and rebuild from the call records after a restart.
+CC counts this route's calls only; calls reaching the same PBX from campaigns
+or other routes are not included. The Routes list shows, per server, live
+calls, today's and this month's answered against the caps, and why it is being
+skipped.
+
+Call records: the **Answered by server** filter combines with route, date and
+status, so "this number, this server, last month" is one CSV download.
+
 ## Inbound tab: dashboard, call records, routes
 
 - **Dashboard** (`/inbound`) refreshes every 3 seconds. It shows calls in

@@ -662,8 +662,14 @@ function cdrFilters(q) {
     from: day(q.from), to: day(q.to),
     route: q.route === 'unmatched' || inbound.get(String(q.route || '')) ? String(q.route) : '',
     status: inbound.STATUS[q.status] ? q.status : '',
+    server: (store.load().servers || []).some((v) => v.id === q.server) ? String(q.server) : '',
     q: String(q.q || '').replace(/[^\d]/g, '').slice(0, 20),
   };
+}
+/** cdr() also needs the server's name, for records made before serverId was stored. */
+function cdrQuery(f) {
+  const sv = (store.load().servers || []).find((v) => v.id === f.server);
+  return { ...f, serverName: sv ? sv.name : '' };
 }
 
 /** Everything the dashboard shows, also served as JSON for its refresh. */
@@ -694,7 +700,7 @@ app.get('/api/inbound/live', auth, async (req, res) => {
 
 app.get('/inbound/cdr', auth, (req, res) => {
   const f = cdrFilters(req.query);
-  const { rows, from, to } = inbound.cdr(f);
+  const { rows, from, to } = inbound.cdr(cdrQuery(f));
   const per = 100;
   const pages = Math.max(1, Math.ceil(rows.length / per));
   const page = Math.min(pages, Math.max(1, parseInt(req.query.page, 10) || 1));
@@ -707,7 +713,7 @@ app.get('/inbound/cdr', auth, (req, res) => {
 });
 app.get('/inbound/cdr.csv', auth, (req, res) => {
   const f = cdrFilters(req.query);
-  const { rows, from, to } = inbound.cdr(f);
+  const { rows, from, to } = inbound.cdr(cdrQuery(f));
   const span = from ? (from === to ? from : `${from}_${to}`) : 'all';
   res.type('text/csv').attachment(`inbound-calls-${span}.csv`).send(calls.toCsv(rows));
 });
@@ -720,6 +726,12 @@ app.get('/inbound/routes', auth, (req, res) => {
     editing: req.query.edit ? inbound.get(req.query.edit) : null,
     live: inbound.liveCounts(), sipIp: publicIp(),
     open: Object.fromEntries(rules.map((r) => [r.id, inbound.isOpen(r)])),
+    usage: (() => {
+      const s = store.load(), servers = {};
+      for (const sv of s.servers || []) { const i = inbound.serverInfo(s, sv.id); if (i) servers[sv.id] = i; }
+      return Object.fromEntries(rules.filter((r) => r.action === 'fastlane')
+        .map((r) => [r.id, inbound.fastlaneUsage(r, servers)]));
+    })(),
   }));
 });
 app.post('/inbound/save', auth, async (req, res) => {

@@ -57,6 +57,16 @@ function fmtDur(s){ s = Math.round(s || 0); return s >= 60 ? Math.floor(s/60) + 
         <td style="font-size:12px">
           <% if (r.action === 'ivr') { %>IVR: <strong><%= fl ? fl.name : 'flow deleted' %></strong>
             <div class="muted" style="font-size:11px">default server <%= nameOf(settings.servers || [], r.serverId) || 'none' %></div>
+          <% } else if (r.action === 'fastlane') { %>Fastlane → <strong><%= (r.fastlane || []).length %> server<%= (r.fastlane || []).length === 1 ? '' : 's' %></strong><%= r.voicemail ? ' · then voicemail' : '' %>
+            <% (usage[r.id] || []).forEach(function(u){ %>
+              <div class="muted" style="font-size:11px;white-space:nowrap">
+                <span class="mono">P<%= u.priority %></span> <%= u.name %> —
+                live <span class="mono"><%= u.live %><%= u.cc ? '/' + u.cc : '' %></span> ·
+                today <span class="mono"><%= u.today %><%= u.dailyCap ? '/' + u.dailyCap : '' %></span> ·
+                month <span class="mono"><%= u.month %><%= u.monthlyCap ? '/' + u.monthlyCap : '' %></span>
+                <% if (u.blocked) { %><span class="pill <%= u.enabled ? 'p-warn' : 'p-gray' %>"><%= u.blocked %></span><% } %>
+              </div>
+            <% }) %>
           <% } else { %>Forward → <strong><%= nameOf(settings.servers || [], r.serverId) || 'server deleted' %></strong>
             <div class="muted" style="font-size:11px"><%= r.ringSeconds %>s
               <%= r.backupServerId ? '· then ' + (nameOf(settings.servers || [], r.backupServerId) || '?') : '' %>
@@ -133,8 +143,9 @@ function fmtDur(s){ s = Math.round(s || 0); return s >= 60 ? Math.floor(s/60) + 
       <div class="grid-3">
         <div class="form-group"><label class="form-label">Action</label>
           <select class="form-select" name="action" id="in-action" onchange="syncForm()">
-            <option value="ivr" <%= e.action !== 'forward' ? 'selected' : '' %>>Play an IVR flow</option>
+            <option value="ivr" <%= !e.action || e.action === 'ivr' ? 'selected' : '' %>>Play an IVR flow</option>
             <option value="forward" <%= e.action === 'forward' ? 'selected' : '' %>>Forward straight to a PBX</option>
+            <option value="fastlane" <%= e.action === 'fastlane' ? 'selected' : '' %>>Fastlane — spread across servers</option>
           </select></div>
         <div class="form-group" data-for="ivr"><label class="form-label">IVR flow</label>
           <select class="form-select" name="flowId">
@@ -144,7 +155,7 @@ function fmtDur(s){ s = Math.round(s || 0); return s >= 60 ? Math.floor(s/60) + 
             <% }) %></select>
           <span class="muted" style="font-size:11px">The same flows campaigns use. Backup server and voicemail
             are set per key on the flow.</span></div>
-        <div class="form-group"><label class="form-label" id="in-server-label">Default server</label>
+        <div class="form-group" data-for="ivr forward"><label class="form-label" id="in-server-label">Default server</label>
           <select class="form-select" name="serverId">
             <option value="">— none —</option>
             <% servers.forEach(function(s){ %>
@@ -153,12 +164,25 @@ function fmtDur(s){ s = Math.round(s || 0); return s >= 60 ? Math.floor(s/60) + 
           <span class="muted" style="font-size:11px" data-for="ivr">Where a flow key with no department of its own sends the caller.</span></div>
       </div>
 
-      <div class="grid-3" data-for="forward">
+      <div data-for="fastlane" style="margin-bottom:12px">
+        <div class="muted" style="font-size:11px;margin-bottom:8px">Calls go to the enabled server with the lowest
+          <strong>priority</strong> number first; servers with the same priority share the calls (least busy first).
+          A server that is full (<strong>CC</strong>), has hit its <strong>daily</strong> or <strong>monthly cap</strong>
+          (answered calls), or does not answer within its <strong>ring time</strong> is skipped for the next one.
+          <strong>0 = unlimited</strong> everywhere; ring time 0 rings until answered (5 minutes at most).</div>
+        <table class="tbl" id="fl-table"><thead><tr>
+          <th>Server</th><th style="width:90px">CC</th><th style="width:90px">Priority</th><th style="width:100px">Ring (s)</th>
+          <th style="width:110px">Daily cap</th><th style="width:110px">Monthly cap</th><th style="width:110px">Forwarding</th><th></th>
+        </tr></thead><tbody id="fl-body"></tbody></table>
+        <button class="btn btn-sm" type="button" onclick="addFl()">+ Add a server</button>
+      </div>
+
+      <div class="grid-3" data-for="forward fastlane">
         <div class="form-group"><label class="form-label">While it rings</label>
           <select class="form-select" name="holdAudio"><%- audioOpts(e.holdAudio, 'Ringback tone') %></select></div>
-        <div class="form-group"><label class="form-label">Ring for (s)</label>
+        <div class="form-group" data-for="forward"><label class="form-label">Ring for (s)</label>
           <input class="form-input" name="ringSeconds" type="number" min="10" max="300" value="<%= e.ringSeconds || 30 %>"></div>
-        <div class="form-group"><label class="form-label">If nobody answers, try</label>
+        <div class="form-group" data-for="forward"><label class="form-label">If nobody answers, try</label>
           <select class="form-select" name="backupServerId">
             <option value="">— no backup server —</option>
             <% servers.forEach(function(s){ %>
@@ -168,7 +192,8 @@ function fmtDur(s){ s = Math.round(s || 0); return s >= 60 ? Math.floor(s/60) + 
           <input type="hidden" name="voicemail" value="false">
           <label style="display:flex;gap:6px;align-items:center;font-size:12px">
             <input type="checkbox" name="voicemail" value="true" <%= e.voicemail ? 'checked' : '' %>> Take a voicemail</label>
-          <span class="muted" style="font-size:11px">Otherwise the call ends.</span></div>
+          <span class="muted" style="font-size:11px">When no server answers<span data-for="fastlane"> or none is
+            available</span>. Otherwise the call ends.</span></div>
         <div class="form-group"><label class="form-label">Voicemail prompt</label>
           <select class="form-select" name="voicemailAudio"><%- audioOpts(e.voicemailAudio, '— beep only —') %></select></div>
         <div class="form-group"><label class="form-label">Longest message (s)</label>
@@ -233,10 +258,33 @@ function applyProvider(name){
   if (p.sources && (!box.value.trim() || confirm('Replace the IPs with ' + p.label + '\'s published list?')))
     box.value = p.sources;
 }
+var FL_SERVERS = <%- safeJson(servers.map(function(s){ return { id: s.id, name: s.name, routeNumber: s.routeNumber }; })) %>;
+var FL_ROWS = <%- safeJson(e.fastlane || []) %>;
+function addFl(t){
+  t = t || { serverId: '', cc: 0, priority: 1, ringSeconds: 0, dailyCap: 0, monthlyCap: 0, enabled: true };
+  var opts = '<option value="">— pick a server —</option>' + FL_SERVERS.map(function(s){
+    return '<option value="' + escHtml(s.id) + '"' + (s.id === t.serverId ? ' selected' : '') + '>' + escHtml(s.name) + ' — ' + escHtml(s.routeNumber) + '</option>'; }).join('');
+  var num = function(name, v, min){ return '<td><input class="form-input mono" type="number" min="' + (min || 0) + '" name="' + name + '" value="' + (v == null ? 0 : v) + '"></td>'; };
+  var tr = document.createElement('tr');
+  tr.innerHTML = '<td><select class="form-select" name="flServer[]">' + opts + '</select></td>' +
+    num('flCc[]', t.cc) + num('flPriority[]', t.priority || 1, 1) + num('flRing[]', t.ringSeconds) +
+    num('flDaily[]', t.dailyCap) + num('flMonthly[]', t.monthlyCap) +
+    '<td><select class="form-select" name="flEnabled[]"><option value="yes"' + (t.enabled !== false ? ' selected' : '') + '>On</option>' +
+    '<option value="no"' + (t.enabled === false ? ' selected' : '') + '>Off</option></select></td>' +
+    '<td style="text-align:right"><button class="btn btn-sm btn-danger" type="button" onclick="this.closest(\'tr\').remove()">Remove</button></td>';
+  document.getElementById('fl-body').appendChild(tr);
+}
+(FL_ROWS.length ? FL_ROWS : [null]).forEach(function(t){ addFl(t); });
+document.getElementById('in-form').addEventListener('submit', function(ev){
+  if (document.getElementById('in-action').value !== 'fastlane') return;
+  var ids = [].slice.call(document.querySelectorAll('[name="flServer[]"]')).map(function(x){ return x.value; }).filter(Boolean);
+  if (!ids.length) { ev.preventDefault(); return alert('Fastlane needs at least one server.'); }
+  if (ids.length !== new Set(ids).size) { ev.preventDefault(); return alert('The same server appears twice — give it one row.'); }
+});
 function syncForm(){
   var a = document.getElementById('in-action').value;
-  document.querySelectorAll('[data-for="ivr"]').forEach(function(el){ el.style.display = a === 'ivr' ? '' : 'none'; });
-  document.querySelectorAll('[data-for="forward"]').forEach(function(el){ el.style.display = a === 'forward' ? '' : 'none'; });
+  document.querySelectorAll('[data-for]').forEach(function(el){
+    el.style.display = el.getAttribute('data-for').split(' ').indexOf(a) >= 0 ? '' : 'none'; });
   document.getElementById('in-server-label').textContent = a === 'forward' ? 'Forward to' : 'Default server';
   document.querySelectorAll('[data-for="hours"]').forEach(function(el){
     el.style.display = document.getElementById('in-hours').checked ? '' : 'none'; });

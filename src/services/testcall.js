@@ -524,7 +524,7 @@ async function waitForDigit(job, ms) {
 function serverFor(job, key) {
   const wanted = key && key.serverId;
   if (wanted && job.servers && job.servers[wanted]) {
-    return { ...job.servers[wanted], fellBack: false };
+    return { ...job.servers[wanted], serverId: wanted, fellBack: false };
   }
   return {
     endpoint: job.serverEndpoint,
@@ -544,22 +544,30 @@ function targetsFor(job, key) {
   if (primary.endpoint && primary.routeNumber) out.push({ ...primary, role: 'primary' });
   const b = key && key.backupServerId && job.servers ? job.servers[key.backupServerId] : null;
   if (b && b.endpoint && b.routeNumber && b.endpoint !== primary.endpoint) {
-    out.push({ ...b, role: 'backup', fellBack: false });
+    out.push({ ...b, serverId: key.backupServerId, role: 'backup', fellBack: false });
   }
   return out;
 }
 
 async function doTransfer(job, channel, client, key) {
-  const targets = targetsFor(job, key);
-  if (!targets.length) {
-    if (key && key.voicemail) return runVoicemail(job, channel, client, key);
-    finish(job, false, 'Key pressed, but this module has no server to transfer to. '
-      + 'Add one on the Servers tab, and pick it on the campaign or the IVR key.');
+  // A key can bring its own chooser (Fastlane). It is asked for the next
+  // server at the moment of ringing, so concurrency and caps are checked
+  // against the calls live right then, not when this call arrived.
+  const fixed = key && key.nextTarget ? null : targetsFor(job, key);
+  const nextTarget = (tried) => (key && key.nextTarget ? key.nextTarget(tried, job) : (fixed[tried.length] || null));
+  const first = nextTarget([]);
+  if (!first) {
+    if (key && key.voicemail) {
+      if (key.noTargetText) log(job, key.noTargetText);
+      return runVoicemail(job, channel, client, key);
+    }
+    finish(job, false, (key && key.noTargetText) || ('Key pressed, but this module has no server to transfer to. '
+      + 'Add one on the Servers tab, and pick it on the campaign or the IVR key.'));
     try { await channel.hangup(); } catch (e) {}
     return;
   }
-  if (targets[0].fellBack) {
-    log(job, `The server this key named is gone — using ${targets[0].name || 'the campaign default'}`);
+  if (first.fellBack) {
+    log(job, `The server this key named is gone — using ${first.name || 'the campaign default'}`);
   }
 
   const bridge = client.Bridge();
@@ -614,16 +622,23 @@ async function doTransfer(job, channel, client, key) {
   if (job._watch.unref) job._watch.unref();
 
   let lastProblem = '';
-  const waitS = key.holdSeconds || job.agentRingSeconds;
 
-  // Primary first, then the backup. Each gets the full wait.
-  for (const target of targets) {
+  // Primary first, then the backup (or, for Fastlane, the next eligible
+  // server). Each gets its own full wait.
+  const tried = [];
+  for (;;) {
     if (job.finished || job._torn) break;
-    const backup = target.role === 'backup';
+    const target = nextTarget(tried);
+    if (!target) break;
+    tried.push(target);
+    const waitS = target.ringSeconds || key.holdSeconds || job.agentRingSeconds;
+    const backup = tried.length > 1;
     if (backup) job.path.push('backup');
     log(job, backup
-      ? `No answer — trying the backup, ${target.name || 'server'} (${target.routeNumber})`
+      ? `No answer — trying ${target.role === 'backup' ? 'the backup' : 'the next server'}, `
+        + `${target.name || 'server'} (${target.routeNumber})`
       : `Transferring to ${target.name || 'the campaign server'} (${target.routeNumber})`);
+    if (key.onRing) key.onRing(target, job);       // reserve its concurrency slot
 
     const agentReady = new Promise((resolve) => {
       job._onAgent = async (agentChan) => {
@@ -640,6 +655,7 @@ async function doTransfer(job, channel, client, key) {
           agentChan.once('StasisEnd', () => teardown('Agent'));
           agentUp = true;
           job.transferredTo = target.name || target.routeNumber;
+          job.transferredServerId = target.serverId || '';
           log(job, `Agent answered${backup ? ' on the backup' : ''} — legs bridged`, 'bridged');
         } catch (e) {
           log(job, `Could not bridge: ${e.message}`);
@@ -651,6 +667,7 @@ async function doTransfer(job, channel, client, key) {
 
     log(job, `Ringing ${target.routeNumber} on ${target.name || 'the PBX'} (up to ${waitS}s)`,
       backup ? 'ringing-backup' : 'ringing-agent');
+    job.stateAt = Date.now();                     // each attempt gets its own stuck-timer
     const agent = client.Channel();
     try {
       await withTimeout(agent.originate({
@@ -666,6 +683,7 @@ async function doTransfer(job, channel, client, key) {
     } catch (e) {
       job._onAgent = null;
       try { await agent.hangup(); } catch (err) {}
+      if (key.onRelease) key.onRelease(target, job);
       lastProblem = `Could not ring ${target.name || target.routeNumber}: ${e.message}.`;
       log(job, lastProblem);
       continue;                                   // the backup may still work
@@ -702,6 +720,7 @@ async function doTransfer(job, channel, client, key) {
 
     if (agentUp) {
       if (backup) job.path.push('backup answered');
+      if (key.onAnswer) key.onAnswer(target, job);
       return finish(job, true, job.inbound
         ? `Connected to ${target.name || 'an agent'}${backup ? ' (backup)' : ''}.`
         : `Pressed ${key.key} → transferred${backup ? ' to the backup' : ''}. The lead and the `
@@ -710,6 +729,7 @@ async function doTransfer(job, channel, client, key) {
     }
     job._onAgent = null;                          // a late answer must not bridge now
     try { await agent.hangup(); } catch (e) {}
+    if (key.onRelease) key.onRelease(target, job);
     job.path.push(backup ? 'backup no answer' : 'noagent');
     lastProblem = `Nobody answered on ${target.routeNumber}`
       + `${target.name ? ' (' + target.name + ')' : ''} within ${waitS}s.`;
@@ -1185,7 +1205,8 @@ async function watchdog(job) {
     // here is a live conversation -- only a menu, a hold or something hung.
     const menuS = job.maxCallSeconds > 0 ? job.maxCallSeconds : MENU_CEILING_S;
     // Room for two full rings (primary, backup) and a voicemail on top.
-    if (age > (menuS + 900) * 1000) {
+    // A call ringing servers in turn (Fastlane) is guarded per attempt above.
+    if (age > (menuS + 900) * 1000 && !/^ringing/.test(job.state || '')) {
       await dropChannels(job);
       return finish(job, false,
         `Cleared by watchdog after ${secs}s: the call never reached an outcome.`);

@@ -26,6 +26,11 @@ var pageLink = function(p){ return '/inbound/cdr?' + query + (query ? '&' : '') 
             <% rules.forEach(function(r){ %><option value="<%= r.id %>" <%= f.route === r.id ? 'selected' : '' %>><%= r.name %> — <%= r.number || 'any' %></option><% }) %>
             <option value="unmatched" <%= f.route === 'unmatched' ? 'selected' : '' %>>Refused — no route</option>
           </select></div>
+        <div class="form-group"><label class="form-label">Answered by server</label>
+          <select class="form-select" name="server">
+            <option value="">Any server</option>
+            <% (settings.servers || []).forEach(function(v){ %><option value="<%= v.id %>" <%= f.server === v.id ? 'selected' : '' %>><%= v.name %></option><% }) %>
+          </select></div>
         <div class="form-group"><label class="form-label">Status</label>
           <select class="form-select" name="status">
             <option value="">Any status</option>

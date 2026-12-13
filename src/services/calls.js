@@ -89,6 +89,8 @@ function record(entry) {
       result: entry.result || '',
       path: Array.isArray(entry.path) ? entry.path.join(' > ') : (entry.path || ''),
       jobId: entry.jobId || '',
+      // Which server answered, by id (the name can change later).
+      serverId: entry.serverId || '',
       // Inbound calls: which of our numbers was dialled. Campaign calls: ''.
       direction: entry.direction || 'outbound',
       did: entry.did || '',

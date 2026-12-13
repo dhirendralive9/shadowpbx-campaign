@@ -53,6 +53,39 @@ const get = (id) => readAll().find((r) => r.id === id) || null;
 /** The call-log id for a rule (and for calls that matched nothing). */
 const logId = (ruleId) => `inbound-${ruleId || 'unmatched'}`;
 
+/**
+ * Fastlane rows arrive as parallel arrays from the form, one row per server.
+ * Every limit is a whole number with 0 meaning "no limit"; priority starts at
+ * 1 (tried first).
+ */
+function parseFastlane(data) {
+  const arr = (v) => (v == null ? [] : Array.isArray(v) ? v : [v]);
+  const n = (v, d = 0) => { const x = parseInt(v, 10); return Number.isFinite(x) && x >= 0 ? x : d; };
+  const servers = arr(data['flServer[]'] || data.flServer);
+  const cc = arr(data['flCc[]'] || data.flCc), pri = arr(data['flPriority[]'] || data.flPriority);
+  const ring = arr(data['flRing[]'] || data.flRing), day = arr(data['flDaily[]'] || data.flDaily);
+  const mon = arr(data['flMonthly[]'] || data.flMonthly), on = arr(data['flEnabled[]'] || data.flEnabled);
+  const out = [], seen = new Set();
+  for (let i = 0; i < servers.length; i++) {
+    const serverId = String(servers[i] || '').trim();
+    if (!serverId) continue;
+    if (seen.has(serverId)) {
+      const e = []; e.error = 'The same server appears twice in Fastlane — give it one row.'; return e;
+    }
+    seen.add(serverId);
+    out.push({
+      serverId,
+      cc: Math.min(n(cc[i]), 10000),
+      priority: Math.max(1, Math.min(n(pri[i], 1) || 1, 99)),
+      ringSeconds: Math.min(n(ring[i]), 600),
+      dailyCap: n(day[i]),
+      monthlyCap: n(mon[i]),
+      enabled: !['no', 'false', 'off', '0'].includes(String(on[i] == null ? 'yes' : on[i])),
+    });
+  }
+  return out;
+}
+
 function save(data) {
   const all = readAll();
   const number = digits(data.number);
@@ -72,9 +105,14 @@ function save(data) {
     return { ok: false, error: 'Add the IPs your provider sends calls from (pick the provider to fill them in), '
       + 'or the trunk the number arrives on — otherwise the server refuses its calls.' };
   }
-  const action = data.action === 'forward' ? 'forward' : 'ivr';
+  const action = ['forward', 'fastlane'].includes(data.action) ? data.action : 'ivr';
   if (action === 'ivr' && !data.flowId) return { ok: false, error: 'Pick the IVR flow callers should hear.' };
   if (action === 'forward' && !data.serverId) return { ok: false, error: 'Pick the server to forward to.' };
+  const fastlane = action === 'fastlane' ? parseFastlane(data) : [];
+  if (action === 'fastlane') {
+    if (fastlane.error) return { ok: false, error: fastlane.error };
+    if (!fastlane.length) return { ok: false, error: 'Fastlane needs at least one server.' };
+  }
 
   const days = (Array.isArray(data.days) ? data.days : data.days ? [data.days] : [])
     .filter((d) => DAYS.includes(d));
@@ -94,6 +132,8 @@ function save(data) {
     enabled: data.enabled === undefined ? true : truthy(data.enabled),
     action,
     flowId: action === 'ivr' ? String(data.flowId || '') : '',
+    // Fastlane: several servers, each with its own limits. See fastlaneNext().
+    fastlane: action === 'fastlane' ? fastlane : [],
     // The default server: where a flow key with no department of its own
     // goes, and where "forward" rings.
     serverId: String(data.serverId || ''),
@@ -261,6 +301,74 @@ const active = new Map();                         // ruleId -> Set(channelId)
 // Every inbound call in progress, conversation included: the job finishes
 // when the agent is bridged, the call does not.
 const liveMap = new Map();                        // channelId -> { ruleId, ruleName, caller, did, startedAt, jobId }
+
+// ------------------------------------------------------------- Fastlane
+// Calls ringing or talking on each Fastlane server, per route.
+const onServer = new Map();                       // `${ruleId}:${serverId}` -> Set(channelId)
+const liveOn = (ruleId, serverId) => (onServer.get(`${ruleId}:${serverId}`) || new Set()).size;
+// Answered calls per server today and this month, per route. Seeded from the
+// call records once a day (so a restart does not reset the caps), then
+// counted as calls are answered.
+const capCache = new Map();                       // ruleId -> { day, dayCount, monthCount }
+const RING_UNLIMITED_S = 300;                     // "0 = until answered", with a safety ceiling
+
+function capCounts(rule) {
+  const calls = require('./calls');
+  const today = calls.todayStr();
+  let c = capCache.get(rule.id);
+  if (!c || c.day !== today) {
+    c = { day: today, dayCount: {}, monthCount: {} };
+    for (const r of calls.read(logId(rule.id), { from: `${today.slice(0, 7)}-01`, to: today })) {
+      if (r.outcome !== 'transferred' || !r.serverId) continue;
+      c.monthCount[r.serverId] = (c.monthCount[r.serverId] || 0) + 1;
+      if (calls.dayOf(r.at) === today) c.dayCount[r.serverId] = (c.dayCount[r.serverId] || 0) + 1;
+    }
+    capCache.set(rule.id, c);
+  }
+  return c;
+}
+
+/** Why a Fastlane server cannot take a call right now, or '' if it can. */
+function fastlaneBlock(rule, t, servers, c = capCounts(rule)) {
+  if (!t.enabled) return 'switched off';
+  if (!servers[t.serverId]) return 'server deleted';
+  if (t.cc && liveOn(rule.id, t.serverId) >= t.cc) return `at its ${t.cc} concurrent calls`;
+  if (t.dailyCap && (c.dayCount[t.serverId] || 0) >= t.dailyCap) return `daily cap of ${t.dailyCap} reached`;
+  if (t.monthlyCap && (c.monthCount[t.serverId] || 0) >= t.monthlyCap) return `monthly cap of ${t.monthlyCap} reached`;
+  return '';
+}
+
+/**
+ * The next server for a Fastlane call, or null.
+ *
+ * Lowest priority number first. Among servers of equal priority, the least
+ * loaded (live calls relative to its limit), then the one that has answered
+ * fewest today, so equal servers share the calls. Servers already tried on
+ * this call, switched off, full or capped are skipped.
+ */
+function fastlaneNext(rule, servers, tried) {
+  const c = capCounts(rule);
+  const done = new Set(tried.map((t) => t.serverId));
+  const ok = (rule.fastlane || []).filter((t) => !done.has(t.serverId) && !fastlaneBlock(rule, t, servers, c));
+  if (!ok.length) return null;
+  const load = (t) => (t.cc ? liveOn(rule.id, t.serverId) / t.cc : liveOn(rule.id, t.serverId) / 1000);
+  // Shuffle first so a full tie does not always pick the same server.
+  const pick = ok.map((t) => [Math.random(), t]).sort((a, b) => a[0] - b[0]).map((x) => x[1])
+    .sort((a, b) => a.priority - b.priority || load(a) - load(b)
+      || (c.dayCount[a.serverId] || 0) - (c.dayCount[b.serverId] || 0))[0];
+  return { ...servers[pick.serverId], serverId: pick.serverId, role: 'fastlane',
+    ringSeconds: pick.ringSeconds || RING_UNLIMITED_S };
+}
+
+/** Per-server usage for the Routes page: live, today, this month, and why blocked. */
+function fastlaneUsage(rule, servers) {
+  const c = capCounts(rule);
+  return (rule.fastlane || []).map((t) => ({
+    ...t, name: servers[t.serverId] ? servers[t.serverId].name : 'deleted server',
+    live: liveOn(rule.id, t.serverId), today: c.dayCount[t.serverId] || 0,
+    month: c.monthCount[t.serverId] || 0, blocked: fastlaneBlock(rule, t, servers, c),
+  }));
+}
 const activeCount = (ruleId) => (active.get(ruleId) || new Set()).size;
 const liveCounts = () => Object.fromEntries([...active].map(([k, v]) => [k, v.size]));
 
@@ -344,6 +452,11 @@ async function handle(event, channel, client) {
     const set = active.get(rule.id);
     if (set) set.delete(channel.id);
     liveMap.delete(channel.id);
+    // A conversation holds its Fastlane slot until the caller hangs up.
+    for (const t of rule.fastlane || []) {
+      const ss = onServer.get(`${rule.id}:${t.serverId}`);
+      if (ss) ss.delete(channel.id);
+    }
   });
 
   const servers = {};
@@ -352,6 +465,29 @@ async function handle(event, channel, client) {
     if (info) servers[sv.id] = info;
   }
   const home = serverInfo(s, rule.serverId) || {};
+  const slot = (target, on) => {
+    const k = `${rule.id}:${target.serverId}`;
+    if (!onServer.has(k)) onServer.set(k, new Set());
+    if (on) onServer.get(k).add(channel.id); else onServer.get(k).delete(channel.id);
+  };
+  const fastlaneKey = rule.action === 'fastlane' ? {
+    key: '', action: 'transfer', holdAudio: rule.holdAudio,
+    voicemail: rule.voicemail, voicemailAudio: rule.voicemailAudio,
+    voicemailMaxSeconds: rule.voicemailMaxSeconds,
+    nextTarget: (tried) => fastlaneNext(rule, servers, tried),
+    onRing: (t) => slot(t, true),
+    onRelease: (t) => slot(t, false),
+    onAnswer: (t) => {
+      const c = capCounts(rule);
+      c.dayCount[t.serverId] = (c.dayCount[t.serverId] || 0) + 1;
+      c.monthCount[t.serverId] = (c.monthCount[t.serverId] || 0) + 1;
+    },
+    get noTargetText() {
+      const why = (rule.fastlane || []).map((t) => `${(servers[t.serverId] || {}).name || 'deleted server'}: `
+        + `${fastlaneBlock(rule, t, servers) || 'available'}`);
+      return `No Fastlane server could take the call (${why.join('; ') || 'none configured'}).`;
+    },
+  } : null;
   const open = isOpen(rule);
 
   const job = testcall.adoptInbound({
@@ -368,12 +504,12 @@ async function handle(event, channel, client) {
     sound: flow ? flow.greetingAudio : '',
     vmMeta: { source: 'inbound', sourceId: rule.id, sourceName: rule.name, did },
     closed: open ? null : { audio: rule.closedAudio, voicemail: rule.closedVoicemail },
-    forwardKey: rule.action === 'forward' ? {
+    forwardKey: fastlaneKey || (rule.action === 'forward' ? {
       key: '', action: 'transfer', serverId: rule.serverId,
       holdAudio: rule.holdAudio, holdSeconds: rule.ringSeconds,
       backupServerId: rule.backupServerId, voicemail: rule.voicemail,
       voicemailAudio: rule.voicemailAudio, voicemailMaxSeconds: rule.voicemailMaxSeconds,
-    } : null,
+    } : null),
     onFinish: (j) => {
       const p = (j.path || []).join(' > ');
       const outcome = j.ok && j.state === 'done' && /transfer/.test(p) && !/voicemail/.test(p)
@@ -394,6 +530,7 @@ async function handle(event, channel, client) {
         digits: j.digits || [], talkSeconds: (end - j.startedAt) / 1000,
         totalSeconds: (end - j.startedAt) / 1000,
         trunk: trunk ? trunk.name : endpoint, server: j.transferredTo || '',
+        serverId: j.transferredServerId || '',
         result: j.result || '', path: j.path || [], jobId: j.id, recording: j.recording || '',
       });
     },
@@ -484,6 +621,8 @@ function cdr(f = {}) {
   let rows = ids.flatMap((id) => calls.read(id, { from, to, phone: f.q || '' }));
   for (const r of rows) r.status = statusOf(r.outcome);
   if (f.status && STATUS[f.status]) rows = rows.filter((r) => r.status === f.status);
+  // Which server answered. Records from before serverId was stored match by name.
+  if (f.server) rows = rows.filter((r) => r.serverId === f.server || (!r.serverId && f.serverName && r.server === f.serverName));
   rows.sort((a, b) => String(b.at).localeCompare(String(a.at)));
   return { rows, from, to };
 }
@@ -529,4 +668,5 @@ module.exports = {
   list, get, save, remove, setEnabled, match, isOpen, handle, recentCalls,
   liveCounts, logId, DAYS, allSources, resolveSources, fromAllowed, ipOf,
   liveCalls, cdr, summarize, routesLive, periodRange, STATUS, statusOf,
+  fastlaneNext, fastlaneUsage, fastlaneBlock, serverInfo,
 };

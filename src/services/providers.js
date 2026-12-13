@@ -10,8 +10,8 @@
  *   Telnyx      sip.telnyx.com -- US, EU, AU and CA proxies
  *   SignalWire  publishes no IP list; resolve sip.signalwire.com
  *   Bird        docs.bird.com "IP whitelist for voice calls" (EU/US/APAC POPs) and
- *               its older US servers -- plus 18.202.63.25, seen delivering
- *               calls in practice but missing from the published list
+ *               its older US servers -- plus 18.202.63.25 and 40.180.83.92, both
+ *               seen delivering calls in practice but missing from the published list
  */
 const PROVIDERS = {
   other: { label: 'Other / generic SIP', sources: '',
@@ -25,8 +25,8 @@ const PROVIDERS = {
   signalwire: { label: 'SignalWire', register: false, numberFormat: 'e164', sources: 'sip.signalwire.com',
     note: 'SignalWire publishes no fixed IPs. The hostname is resolved by Asterisk and refreshed every six hours.' },
   bird: { label: 'Bird (MessageBird)', register: false, numberFormat: 'e164',
-    sources: '35.205.0.36, 35.227.0.132, 35.234.192.68, 35.231.33.27, 35.196.4.32, 18.202.63.25',
-    note: 'Bird\'s EU, US and APAC signalling IPs, its older US servers, and 18.202.63.25, which delivers calls but is missing from Bird\'s list. If a call is refused, the Inbound call list shows the IP it came from.' },
+    sources: '35.205.0.36, 35.227.0.132, 35.234.192.68, 35.231.33.27, 35.196.4.32, 18.202.63.25, 40.180.83.92',
+    note: 'Bird\'s EU, US and APAC signalling IPs, its older US servers, and 18.202.63.25 and 40.180.83.92, which deliver calls but are missing from Bird\'s list. If a call is refused, the Inbound call list shows the IP it came from.' },
   vonage: { label: 'Vonage', register: false, numberFormat: 'e164', sources: '',
     note: 'Paste the SIP trunking IPs from Vonage\'s firewall article (their 216.147.x.x signalling addresses).' },
   sipup: { label: 'SIPUP', register: true, numberFormat: 'plain', host: 'sip.sipup.org', sources: '',

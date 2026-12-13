@@ -303,6 +303,23 @@ const active = new Map();                         // ruleId -> Set(channelId)
 // when the agent is bridged, the call does not.
 const liveMap = new Map();                        // channelId -> { ruleId, ruleName, caller, did, startedAt, jobId }
 
+// Channels already taken on as calls (an hour), so a channel announced twice
+// is never two calls.
+const seenChannels = new Map();                   // channelId -> first seen
+const seenSweep = setInterval(() => {
+  const cut = Date.now() - 3600000;
+  for (const [id, at] of seenChannels) if (at < cut) seenChannels.delete(id);
+}, 600000);
+if (seenSweep.unref) seenSweep.unref();
+
+/**
+ * Ghost records written before the repeat-StasisStart guard existed: an
+ * "answer" of a channel that was already gone, logged as a second call.
+ * Hidden from every view and export rather than rewriting the files.
+ */
+const isGhost = (r) => /^Answer failed:.*Channel not found/i.test(r.result || '')
+  && (r.totalSeconds || 0) < 2 && !r.transferred;
+
 // ------------------------------------------------------------- Fastlane
 // Calls ringing or talking on each Fastlane server, per route.
 const onServer = new Map();                       // `${ruleId}:${serverId}` -> Set(channelId)
@@ -392,6 +409,24 @@ async function handle(event, channel, client) {
   const calls = require('./calls');
   const store = require('./settings');
   const ivr = require('./ivr');
+
+  /**
+   * Only a genuinely new call is a call.
+   *
+   * Asterisk also announces a channel entering Stasis when it swaps one
+   * channel for another (a masquerade: event.replace_channel is set) and a
+   * channel can come back into the app. Both arrived here with the original
+   * call's arguments, after the real call was over, and each became a second
+   * call record: "Answer failed: Channel not found", 0 seconds, one for every
+   * real call. A new inbound call is always still ringing.
+   */
+  const state = String(channel.state || '');
+  if (event.replace_channel || seenChannels.has(channel.id) || (state && !/^ring/i.test(state))) {
+    console.log(`[inbound] ignoring a repeat StasisStart for ${channel.id} (state ${state || '?'}`
+      + `${event.replace_channel ? ', replaces ' + event.replace_channel.id : ''})`);
+    return;
+  }
+  seenChannels.set(channel.id, Date.now());
 
   const args = event.args || [];
   const exten = args[1] || '';
@@ -512,7 +547,8 @@ async function handle(event, channel, client) {
     } : null),
     onFinish: (j) => {
       const p = (j.path || []).join(' > ');
-      const outcome = j.ok && j.state === 'done' && /transfer/.test(p) && !/voicemail/.test(p)
+      const outcome = /^Answer failed/.test(j.result || '') ? 'failed'
+        : j.ok && j.state === 'done' && /transfer/.test(p) && !/voicemail/.test(p)
         ? 'transferred'
         : /voicemail/.test(p) ? (j.voicemailSeconds ? 'voicemail' : 'caller-hangup')
         : /closed/.test(p) ? 'closed'
@@ -647,7 +683,7 @@ function cdr(f = {}) {
   const calls = require('./calls');
   const [from, to] = periodRange(f.period, f.from, f.to);
   const ids = f.route ? [logId(f.route === 'unmatched' ? null : f.route)] : calls.listIds('inbound-');
-  let rows = ids.flatMap((id) => calls.read(id, { from, to, phone: f.q || '' }));
+  let rows = ids.flatMap((id) => calls.read(id, { from, to, phone: f.q || '' })).filter((r) => !isGhost(r));
   for (const r of rows) r.status = statusOf(r.outcome);
   if (f.status && STATUS[f.status]) rows = rows.filter((r) => r.status === f.status);
   // Which server answered. Records from before serverId was stored match by name.
@@ -688,7 +724,7 @@ function routesLive(todayRows) {
 function recentCalls(n = 100) {
   const calls = require('./calls');
   const ids = readAll().map((r) => logId(r.id)).concat([logId(null)]);
-  return ids.flatMap((id) => calls.recent(id, n))
+  return ids.flatMap((id) => calls.recent(id, n + 20)).filter((r) => !isGhost(r))
     .sort((a, b) => String(b.at).localeCompare(String(a.at)))
     .slice(0, n);
 }

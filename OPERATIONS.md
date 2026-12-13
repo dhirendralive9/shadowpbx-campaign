@@ -530,6 +530,26 @@ Anything refused here can still be done from a root shell with `ufw`.
 If ufw is not installed: `apt install ufw`. Vultr's cloud firewall (control
 panel) is separate; if one is attached, it must allow the same ports.
 
+## Inbound tab: dashboard, call records, routes
+
+- **Dashboard** (`/inbound`) refreshes every 3 seconds. It shows calls in
+  progress (caller, number dialled, route, what is happening now: menu,
+  ringing, backup, voicemail, talking to an agent, and for how long); today's
+  totals (calls, answered with answer rate, missed, voicemail, talk time); each
+  route's live calls against its limit, open/closed and today's counts; and
+  Asterisk's state. "Inbound calls: REFUSED — app not connected" there means
+  the 603 Decline problem: check `journalctl -u shadowpbx-campaign | grep ARI`.
+- **Call records** (`/inbound/cdr`) filters by period (today, yesterday,
+  this/last week, this/last month, a date, a date range, all time; weeks start
+  Monday), route (or *Refused — no route*), status and caller number. CSV
+  download exports exactly the filtered set.
+  Statuses: **Answered** (reached an agent); **Missed** (no agent answered,
+  the caller hung up, no keypress, outside hours, line limit); **Voicemail**;
+  **Ended in the menu** (chose a non-transfer option); **Refused** (no route,
+  or came from an address the route does not accept).
+- **Routes** (`/inbound/routes`) holds the list of inbound numbers and the
+  add/edit form.
+
 ## Backup server and voicemail on a transfer
 
 On an IVR key that transfers, **If no agent**: pick a backup server to ring next

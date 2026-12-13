@@ -1,0 +1,111 @@
+<%- include('head', { title: 'Inbound', active: 'inbound' }) %>
+<%- include('inbound-tabs') %>
+<%- include('flash') %>
+<%
+function dur(s){ s = Math.round(s || 0); return s >= 3600 ? Math.floor(s/3600) + 'h ' + Math.floor(s%3600/60) + 'm' : s >= 60 ? Math.floor(s/60) + 'm ' + (s%60) + 's' : s + 's'; }
+var t = live.today, a = live.asterisk || {};
+%>
+<div class="kpi-row">
+  <div class="kpi"><div class="kpi-top"><span class="kpi-label">Live calls</span></div>
+    <div class="kpi-val" id="k-live"><%= live.calls.length %></div>
+    <div class="kpi-sub">in progress now</div></div>
+  <div class="kpi"><div class="kpi-top"><span class="kpi-label">Calls today</span></div>
+    <div class="kpi-val" id="k-total"><%= t.total %></div>
+    <div class="kpi-sub" id="k-refused"><%= t.refused ? t.refused + ' refused' : 'since midnight' %></div></div>
+  <div class="kpi"><div class="kpi-top"><span class="kpi-label">Answered</span></div>
+    <div class="kpi-val" id="k-att"><%= t.attended %></div>
+    <div class="kpi-sub" id="k-rate"><%= t.answerRate %>% answer rate</div></div>
+  <div class="kpi"><div class="kpi-top"><span class="kpi-label">Missed</span></div>
+    <div class="kpi-val" id="k-missed"><%= t.missed %></div>
+    <div class="kpi-sub">no agent, hung up, closed</div></div>
+  <div class="kpi"><div class="kpi-top"><span class="kpi-label">Voicemail</span></div>
+    <div class="kpi-val" id="k-vm"><%= t.voicemail %></div>
+    <div class="kpi-sub"><a href="/voicemail" id="k-unheard"><%= live.unheard ? live.unheard + ' unheard' : 'open voicemail' %></a></div></div>
+  <div class="kpi"><div class="kpi-top"><span class="kpi-label">Talk time today</span></div>
+    <div class="kpi-val" id="k-talk"><%= dur(t.talkSeconds) %></div>
+    <div class="kpi-sub">answered calls</div></div>
+</div>
+
+<div class="section">
+  <div class="sec-head"><div class="sec-title">Live calls</div>
+    <span class="muted" style="font-size:11px" id="upd">updates every 3 seconds</span></div>
+  <div class="card">
+    <table class="tbl"><thead><tr><th>From</th><th>To</th><th>Route</th><th>Now</th><th>Agent</th><th>Keys</th><th>Duration</th></tr></thead>
+    <tbody id="live-body"></tbody></table>
+    <div class="empty" id="live-empty" style="display:none">No calls in progress.</div>
+  </div>
+</div>
+
+<div class="grid-3" style="grid-template-columns:2fr 1fr;align-items:start;gap:16px">
+  <div class="section" style="margin:0">
+    <div class="sec-head"><div class="sec-title">Routes</div><a class="sec-link" href="/inbound/routes">Manage</a></div>
+    <div class="card">
+      <table class="tbl"><thead><tr><th>Route</th><th>Number</th><th>Live</th><th>Status</th><th>Today</th><th>Answered</th><th>Missed</th><th>VM</th></tr></thead>
+      <tbody id="routes-body"></tbody></table>
+      <div class="empty" id="routes-empty" style="display:none">No routes yet — <a href="/inbound/routes">add one</a>.</div>
+    </div>
+  </div>
+  <div class="section" style="margin:0">
+    <div class="sec-head"><div class="sec-title">Asterisk</div></div>
+    <div class="card" id="ast-card" style="font-size:12px;line-height:2"></div>
+  </div>
+</div>
+
+<div class="section" style="margin-top:20px">
+  <div class="sec-head"><div class="sec-title">Recent calls</div><a class="sec-link" href="/inbound/cdr">All call records</a></div>
+  <div class="card">
+    <table class="tbl"><thead><tr><th>When</th><th>From</th><th>To</th><th>Route</th><th>Status</th><th>Answered by</th><th>Length</th><th></th></tr></thead>
+    <tbody id="recent-body"></tbody></table>
+    <div class="empty" id="recent-empty" style="display:none">No inbound calls yet.</div>
+  </div>
+</div>
+
+<script>
+var LIVE = <%- safeJson(live) %>;
+function dur(s){ s=Math.round(s||0); return s>=3600?Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m':s>=60?Math.floor(s/60)+'m '+(s%60)+'s':s+'s'; }
+var PILL = { attended:'p-ok', voicemail:'p-warn', missed:'p-bad', refused:'p-gray', ivr:'p-gray' };
+function el(id){ return document.getElementById(id); }
+function rows(body, empty, list, fn){ el(body).innerHTML = list.map(fn).join(''); el(empty).style.display = list.length ? 'none' : ''; }
+function render(d){
+  var t = d.today, a = d.asterisk || {};
+  el('k-live').textContent = d.calls.length; el('k-total').textContent = t.total;
+  el('k-refused').textContent = t.refused ? t.refused + ' refused' : 'since midnight';
+  el('k-att').textContent = t.attended; el('k-rate').textContent = t.answerRate + '% answer rate';
+  el('k-missed').textContent = t.missed; el('k-vm').textContent = t.voicemail;
+  el('k-unheard').textContent = d.unheard ? d.unheard + ' unheard' : 'open voicemail';
+  el('k-talk').textContent = dur(t.talkSeconds);
+  rows('live-body', 'live-empty', d.calls, function(c){
+    return '<tr><td class="mono">'+escHtml(c.caller||'unknown')+'</td><td class="mono">'+escHtml(c.did)+'</td><td>'+escHtml(c.ruleName)+
+      '</td><td><span class="pill '+(c.state==='bridged'?'p-ok':c.state==='voicemail'?'p-warn':'p-gray')+'">'+escHtml(c.stateLabel)+'</span></td><td>'+escHtml(c.agent)+
+      '</td><td class="mono">'+escHtml(c.digits)+'</td><td class="mono">'+dur(c.seconds)+'</td></tr>'; });
+  rows('routes-body', 'routes-empty', d.routes, function(r){
+    var st = !r.enabled ? '<span class="pill p-gray">disabled</span>' : !r.hoursEnabled ? '<span class="pill p-ok">open</span>'
+      : '<span class="pill '+(r.open?'p-ok':'p-gray')+'">'+(r.open?'open':'closed')+'</span>';
+    return '<tr><td><a href="/inbound/cdr?route='+encodeURIComponent(r.id)+'">'+escHtml(r.name)+'</a></td><td class="mono">'+escHtml(r.number)+
+      '</td><td class="mono">'+r.live+(r.maxConcurrent?' / '+r.maxConcurrent:'')+'</td><td>'+st+'</td><td class="mono">'+r.today+
+      '</td><td class="mono">'+r.attended+'</td><td class="mono">'+r.missed+'</td><td class="mono">'+r.voicemail+'</td></tr>'; });
+  var ok = function(b, yes, no){ return '<span class="pill '+(b?'p-ok':'p-bad')+'">'+(b?yes:no)+'</span>'; };
+  el('ast-card').innerHTML = !a.running ? ok(false,'','Asterisk is not running') :
+    'Status '+ok(true,'running','')+'<br>'+
+    'Inbound calls '+ok(a.ariApp,'accepted','REFUSED — app not connected')+'<br>'+
+    'Active channels <span class="mono">'+a.channels+'</span> · calls <span class="mono">'+a.calls+'</span><br>'+
+    'Provider IPs accepted <span class="mono">'+a.inboundIps+'</span><br>'+
+    '<span class="muted">'+escHtml(a.version||'')+(a.uptime?' · up '+escHtml(a.uptime):'')+'</span>';
+  rows('recent-body', 'recent-empty', d.recent, function(c){
+    return '<tr><td class="mono" style="font-size:11px">'+new Date(c.at).toLocaleString('en-GB')+'</td><td class="mono">'+escHtml(c.phone||'unknown')+
+      '</td><td class="mono">'+escHtml(c.did||'')+'</td><td>'+escHtml(c.campaignName)+'</td><td><span class="pill '+(PILL[c.status]||'p-gray')+'" title="'+escHtml(c.result)+'">'+escHtml(c.outcomeLabel)+
+      '</span></td><td>'+escHtml(c.server||'')+'</td><td class="mono">'+dur(c.totalSeconds)+'</td><td>'+
+      (c.recording?'<a class="btn btn-sm" target="_blank" href="/recordings/'+escHtml(c.recording)+'">Play</a>':'')+'</td></tr>'; });
+}
+render(LIVE);
+var fails = 0;
+function poll(){
+  fetch('/api/inbound/live', { credentials:'same-origin' }).then(function(r){ return r.json(); }).then(function(d){
+    if (!d.ok) throw new Error(d.error || 'error');
+    fails = 0; render(d); el('upd').textContent = 'updated ' + new Date(d.at).toLocaleTimeString('en-GB');
+  }).catch(function(){ fails++; el('upd').textContent = 'connection lost — retrying'; })
+  .then(function(){ setTimeout(poll, fails ? 6000 : 3000); });
+}
+setTimeout(poll, 3000);
+</script>
+<%- include('foot') %>

@@ -258,6 +258,9 @@ function isOpen(rule, now = new Date()) {
 
 // ------------------------------------------------------------- live calls
 const active = new Map();                         // ruleId -> Set(channelId)
+// Every inbound call in progress, conversation included: the job finishes
+// when the agent is bridged, the call does not.
+const liveMap = new Map();                        // channelId -> { ruleId, ruleName, caller, did, startedAt, jobId }
 const activeCount = (ruleId) => (active.get(ruleId) || new Set()).size;
 const liveCounts = () => Object.fromEntries([...active].map(([k, v]) => [k, v.size]));
 
@@ -340,6 +343,7 @@ async function handle(event, channel, client) {
   channel.once('ChannelDestroyed', () => {
     const set = active.get(rule.id);
     if (set) set.delete(channel.id);
+    liveMap.delete(channel.id);
   });
 
   const servers = {};
@@ -394,8 +398,122 @@ async function handle(event, channel, client) {
       });
     },
   }, channel, client);
+  liveMap.set(channel.id, { ruleId: rule.id, ruleName: rule.name, caller, did,
+    startedAt: Date.now(), jobId: job.id });
   console.log(`[inbound] ${caller || '?'} -> ${did} matched "${rule.name}" (job ${job.id})`);
   return job;
+}
+
+// ------------------------------------------------------------- live view
+const STATE_LABEL = {
+  answered: 'Answering', greeting: 'Hearing the menu', 'awaiting-key': 'Waiting for a key',
+  key: 'Pressed a key', 'ringing-agent': 'Ringing an agent', 'ringing-backup': 'Ringing the backup',
+  voicemail: 'Leaving a voicemail', bridged: 'Talking to an agent', playing: 'Hearing a message',
+};
+
+/** Calls in progress right now, longest first. */
+function liveCalls() {
+  const testcall = require('./testcall');
+  const now = Date.now();
+  return [...liveMap.entries()].map(([channelId, c]) => {
+    const j = testcall.get(c.jobId);
+    let state = j ? j.state : 'answered';
+    // A finished job whose channel is still up is a bridged conversation.
+    if (j && j.finished) state = j.ok ? 'bridged' : 'ending';
+    return {
+      channelId, ruleId: c.ruleId, ruleName: c.ruleName, caller: c.caller, did: c.did,
+      seconds: Math.round((now - c.startedAt) / 1000), state,
+      stateLabel: STATE_LABEL[state] || (state === 'ending' ? 'Ending' : state),
+      agent: j ? (j.transferredTo || '') : '', digits: j ? (j.digits || []).join('') : '',
+    };
+  }).sort((a, b) => b.seconds - a.seconds);
+}
+
+// ------------------------------------------------------------------ CDR
+/**
+ * Status groups for filtering. Outcome codes are what happened; these are
+ * what a person asks for: did someone answer, did we miss it, voicemail.
+ */
+const STATUS = {
+  attended: { label: 'Answered', outcomes: ['transferred'] },
+  missed: { label: 'Missed', outcomes: ['no-agent', 'caller-hangup', 'no-keypress', 'closed', 'busy-limit'] },
+  voicemail: { label: 'Voicemail', outcomes: ['voicemail'] },
+  ivr: { label: 'Ended in the menu', outcomes: ['menu-ended', 'opted-out'] },
+  refused: { label: 'Refused', outcomes: ['unmatched', 'failed'] },
+};
+const statusOf = (outcome) => Object.keys(STATUS).find((k) => STATUS[k].outcomes.includes(outcome)) || 'missed';
+
+const pad2 = (n) => String(n).padStart(2, '0');
+const ymd = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * A named period as [from, to] calendar days, in the server's local time --
+ * the same calendar the call logs are filed under. Weeks start on Monday.
+ */
+function periodRange(period, from, to, now = new Date()) {
+  const d = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const shift = (base, days) => new Date(base.getFullYear(), base.getMonth(), base.getDate() + days);
+  const monday = shift(d, -((d.getDay() + 6) % 7));
+  switch (period) {
+    case 'yesterday': { const y = shift(d, -1); return [ymd(y), ymd(y)]; }
+    case 'this-week': return [ymd(monday), ymd(d)];
+    case 'last-week': return [ymd(shift(monday, -7)), ymd(shift(monday, -1))];
+    case 'this-month': return [ymd(new Date(d.getFullYear(), d.getMonth(), 1)), ymd(d)];
+    case 'last-month': return [ymd(new Date(d.getFullYear(), d.getMonth() - 1, 1)),
+      ymd(new Date(d.getFullYear(), d.getMonth(), 0))];
+    case 'date': return DAY_RE.test(from || '') ? [from, from] : [ymd(d), ymd(d)];
+    case 'range': {
+      const a = DAY_RE.test(from || '') ? from : ymd(d), b = DAY_RE.test(to || '') ? to : a;
+      return a <= b ? [a, b] : [b, a];
+    }
+    case 'all': return ['', ''];
+    default: return [ymd(d), ymd(d)];                  // today
+  }
+}
+
+/**
+ * Call records across every inbound route (and refused calls), filtered.
+ *   { period, from, to, route: ruleId|'unmatched'|'', status, q }
+ * Routes deleted since still have their history; their records are included.
+ */
+function cdr(f = {}) {
+  const calls = require('./calls');
+  const [from, to] = periodRange(f.period, f.from, f.to);
+  const ids = f.route ? [logId(f.route === 'unmatched' ? null : f.route)] : calls.listIds('inbound-');
+  let rows = ids.flatMap((id) => calls.read(id, { from, to, phone: f.q || '' }));
+  for (const r of rows) r.status = statusOf(r.outcome);
+  if (f.status && STATUS[f.status]) rows = rows.filter((r) => r.status === f.status);
+  rows.sort((a, b) => String(b.at).localeCompare(String(a.at)));
+  return { rows, from, to };
+}
+
+/** Headline numbers for a set of records. */
+function summarize(rows) {
+  const out = { total: rows.length, attended: 0, missed: 0, voicemail: 0, ivr: 0, refused: 0, talkSeconds: 0 };
+  for (const r of rows) {
+    const st = r.status || statusOf(r.outcome);
+    out[st] = (out[st] || 0) + 1;
+    if (st === 'attended') out.talkSeconds += r.totalSeconds || 0;
+  }
+  out.answerRate = (out.total - out.refused) ? Math.round(100 * out.attended / (out.total - out.refused)) : 0;
+  return out;
+}
+
+/** Per route, for the dashboard: live calls, limit, open now, today's counts. */
+function routesLive(todayRows) {
+  const byRule = {};
+  for (const r of todayRows) {
+    const id = String(r.campaignId || '').replace(/^inbound-/, '');
+    (byRule[id] = byRule[id] || []).push(r);
+  }
+  return readAll().map((r) => {
+    const s = summarize(byRule[r.id] || []);
+    return { id: r.id, name: r.name, number: r.number || 'any number', enabled: r.enabled,
+      live: activeCount(r.id), maxConcurrent: r.maxConcurrent || 0, open: isOpen(r),
+      hoursEnabled: !!(r.hours && r.hours.enabled), today: s.total, attended: s.attended,
+      missed: s.missed, voicemail: s.voicemail };
+  });
 }
 
 /** Recent inbound calls across every rule (and unmatched), newest first. */
@@ -410,4 +528,5 @@ function recentCalls(n = 100) {
 module.exports = {
   list, get, save, remove, setEnabled, match, isOpen, handle, recentCalls,
   liveCounts, logId, DAYS, allSources, resolveSources, fromAllowed, ipOf,
+  liveCalls, cdr, summarize, routesLive, periodRange, STATUS, statusOf,
 };

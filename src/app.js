@@ -653,27 +653,81 @@ function publicIp() {
   return '';
 }
 
-app.get('/inbound', auth, (req, res) => {
+/** Filters for the CDR, from the query string, shapes checked. */
+function cdrFilters(q) {
+  const periods = ['today', 'yesterday', 'this-week', 'last-week', 'this-month', 'last-month', 'date', 'range', 'all'];
+  const day = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) ? String(v) : '');
+  return {
+    period: periods.includes(q.period) ? q.period : 'today',
+    from: day(q.from), to: day(q.to),
+    route: q.route === 'unmatched' || inbound.get(String(q.route || '')) ? String(q.route) : '',
+    status: inbound.STATUS[q.status] ? q.status : '',
+    q: String(q.q || '').replace(/[^\d]/g, '').slice(0, 20),
+  };
+}
+
+/** Everything the dashboard shows, also served as JSON for its refresh. */
+async function inboundLive() {
+  const today = inbound.cdr({ period: 'today' }).rows;
+  return {
+    at: new Date().toISOString(),
+    calls: inbound.liveCalls(),
+    today: inbound.summarize(today),
+    routes: inbound.routesLive(today),
+    asterisk: await asterisk.liveInfo().catch(() => ({ running: false })),
+    // Tail-read of each route's newest log file: cheap enough to poll.
+    recent: inbound.recentCalls(15).map((r) => ({ ...r, status: inbound.statusOf(r.outcome) })),
+    unheard: voicemail.unheard(),
+  };
+}
+
+app.get('/inbound', auth, async (req, res) => {
+  // Links from before the sub-tabs existed.
+  if (req.query.edit) return res.redirect(`/inbound/routes?edit=${encodeURIComponent(req.query.edit)}#form`);
+  if (req.query.rule) return res.redirect(`/inbound/cdr?route=${encodeURIComponent(req.query.rule)}&period=this-month`);
+  res.render('inbound-dashboard', base(req, { active: 'inbound', sub: 'dashboard', live: await inboundLive() }));
+});
+app.get('/api/inbound/live', auth, async (req, res) => {
+  try { res.json({ ok: true, ...(await inboundLive()) }); }
+  catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+
+app.get('/inbound/cdr', auth, (req, res) => {
+  const f = cdrFilters(req.query);
+  const { rows, from, to } = inbound.cdr(f);
+  const per = 100;
+  const pages = Math.max(1, Math.ceil(rows.length / per));
+  const page = Math.min(pages, Math.max(1, parseInt(req.query.page, 10) || 1));
+  res.render('inbound-cdr', base(req, {
+    active: 'inbound', sub: 'cdr', f, from, to,
+    rows: rows.slice((page - 1) * per, page * per), total: rows.length, page, pages,
+    summary: inbound.summarize(rows), rules: inbound.list(), statuses: inbound.STATUS,
+    query: new URLSearchParams(Object.entries(f).filter(([, v]) => v)).toString(),
+  }));
+});
+app.get('/inbound/cdr.csv', auth, (req, res) => {
+  const f = cdrFilters(req.query);
+  const { rows, from, to } = inbound.cdr(f);
+  const span = from ? (from === to ? from : `${from}_${to}`) : 'all';
+  res.type('text/csv').attachment(`inbound-calls-${span}.csv`).send(calls.toCsv(rows));
+});
+
+app.get('/inbound/routes', auth, (req, res) => {
   const rules = inbound.list();
-  const filter = rules.some((r) => r.id === req.query.rule) || req.query.rule === 'unmatched'
-    ? req.query.rule : '';
   res.render('inbound', base(req, {
-    active: 'inbound',
+    active: 'inbound', sub: 'routes',
     rules, flows: ivr.list(), files: audio.list(),
     editing: req.query.edit ? inbound.get(req.query.edit) : null,
-    recent: filter ? calls.recent(inbound.logId(filter === 'unmatched' ? null : filter), 100)
-      : inbound.recentCalls(100),
-    filter, live: inbound.liveCounts(),
-    sipIp: publicIp(), unheard: voicemail.unheard(),
+    live: inbound.liveCounts(), sipIp: publicIp(),
     open: Object.fromEntries(rules.map((r) => [r.id, inbound.isOpen(r)])),
   }));
 });
 app.post('/inbound/save', auth, async (req, res) => {
   const r = inbound.save(req.body);
   if (!r.ok && req.body.id) {
-    return res.redirect(`/inbound?edit=${encodeURIComponent(req.body.id)}&err=${encodeURIComponent(r.error)}`);
+    return res.redirect(`/inbound/routes?edit=${encodeURIComponent(req.body.id)}&err=${encodeURIComponent(r.error)}`);
   }
-  if (!r.ok) return res.redirect(back('/inbound', r));
+  if (!r.ok) return res.redirect(back('/inbound/routes', r));
   // The provider IPs on this number become Asterisk's to accept...
   const a = await asterisk.applySettings(store.load());
   let msg = r.message + (a.ok ? ' Asterisk will accept calls from its provider IPs.' : ` ${a.message}`);
@@ -684,18 +738,18 @@ app.post('/inbound/save', auth, async (req, res) => {
     if (f.added.length) msg += ` Firewall opened for ${f.added.join(', ')}.`;
     if (f.failed.length) msg += ` Firewall could not open: ${f.failed.join('; ')}.`;
   }
-  res.redirect(back('/inbound', { ok: true, message: msg }));
+  res.redirect(back('/inbound/routes', { ok: true, message: msg }));
 });
 app.post('/inbound/:id/enable', auth, (req, res) =>
-  res.redirect(back('/inbound', inbound.setEnabled(req.params.id, true))));
+  res.redirect(back('/inbound/routes', inbound.setEnabled(req.params.id, true))));
 app.post('/inbound/:id/disable', auth, (req, res) =>
-  res.redirect(back('/inbound', inbound.setEnabled(req.params.id, false))));
+  res.redirect(back('/inbound/routes', inbound.setEnabled(req.params.id, false))));
 app.post('/inbound/:id/delete', auth, async (req, res) => {
   const r = inbound.remove(req.params.id);
   // Its IPs leave Asterisk's accept list (unless another number uses them).
   // Firewall rules are left alone: another number or trunk may rely on them.
   if (r.ok) await asterisk.applySettings(store.load()).catch(() => {});
-  res.redirect(back('/inbound', r));
+  res.redirect(back('/inbound/routes', r));
 });
 app.get('/inbound/:id/calls.csv', auth, (req, res) => {
   const id = req.params.id === 'unmatched' ? null : req.params.id;

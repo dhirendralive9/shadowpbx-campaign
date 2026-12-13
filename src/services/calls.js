@@ -106,6 +106,14 @@ function record(entry) {
   }
 }
 
+/** Every log id with records, optionally only those starting with `prefix`. */
+function listIds(prefix = '') {
+  try {
+    return fs.readdirSync(DIR, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && d.name.startsWith(prefix)).map((d) => d.name);
+  } catch (e) { return []; }
+}
+
 /** Days this campaign has records for, newest first. */
 function days(campaignId) {
   try {
@@ -267,5 +275,5 @@ function removeAll(campaignId) {
 
 module.exports = {
   DIR, OUTCOMES, outcomeLabel, record, days, read, readDay, recent,
-  summary, toCsv, removeAll, dayOf, todayStr,
+  summary, toCsv, removeAll, dayOf, todayStr, listIds,
 };

@@ -76,6 +76,36 @@ function parseContacts(out) {
   return rows;
 }
 
+/**
+ * Small live summary for dashboards polled every few seconds: cached for
+ * three seconds so several open tabs do not each spawn four CLI processes.
+ */
+let liveCache = { at: 0, data: null };
+async function liveInfo(ariApp = process.env.ARI_APP || 'shadowpbx-campaign') {
+  if (liveCache.data && Date.now() - liveCache.at < 3000) return liveCache.data;
+  const running = await isRunning();
+  let data = { running, version: '', uptime: '', channels: 0, calls: 0, ariApp: false, inboundIps: 0 };
+  if (running) {
+    const [ver, up, ch, apps, ident] = await Promise.all([
+      cli('core show version'), cli('core show uptime seconds'), cli('core show channels count'),
+      cli('ari show apps'), cli('pjsip show identify inbound-dids'),
+    ]);
+    const secs = parseInt((/System uptime:\s*(\d+)/.exec(up.out) || [])[1], 10) || 0;
+    const d = Math.floor(secs / 86400), h = Math.floor(secs % 86400 / 3600), m = Math.floor(secs % 3600 / 60);
+    data = {
+      running,
+      version: ((ver.out.split('\n')[0] || '').match(/Asterisk\s+\S+/) || [''])[0],
+      uptime: secs ? `${d ? d + 'd ' : ''}${h}h ${m}m` : '',
+      channels: parseInt((/(\d+)\s+active channel/i.exec(ch.out) || [])[1], 10) || 0,
+      calls: parseInt((/(\d+)\s+active call/i.exec(ch.out) || [])[1], 10) || 0,
+      ariApp: new RegExp(`^\\s*${ariApp}\\s*$`, 'm').test(apps.out),
+      inboundIps: (ident.out.match(/Match:/g) || []).length,
+    };
+  }
+  liveCache = { at: Date.now(), data };
+  return data;
+}
+
 async function status() {
   const running = await isRunning();
   if (!running) {
@@ -493,4 +523,4 @@ function listSounds() {
   }
 }
 
-module.exports = { cli, status, isRunning, renderPjsip, activeEndpoints, applySettings, listSounds, diagnoseTrunk, reRegister, logTail, SOUNDS_DIR };
+module.exports = { cli, status, liveInfo, isRunning, renderPjsip, activeEndpoints, applySettings, listSounds, diagnoseTrunk, reRegister, logTail, SOUNDS_DIR };

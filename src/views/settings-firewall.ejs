@@ -6,11 +6,10 @@ function fromLabel(f){ return !f || f === 'any' ? 'anywhere' : f; }
 var missing = suggested.filter(function(s){ return !s.error && !s.present; });
 var groups = ['Access', 'SIP', 'Audio'];
 %>
+<nav class="sub-tabs">
+  <a class="sub-tab <%= sub === 'firewall' ? 'active' : '' %>" href="/settings/firewall">Firewall</a>
+</nav>
 <div class="section">
-  <div class="sec-head"><div class="sec-title">Settings</div>
-    <div style="display:flex;gap:6px">
-      <a class="btn btn-sm <%= sub === 'firewall' ? 'btn-primary' : '' %>" href="/settings/firewall">Firewall</a>
-    </div></div>
 
   <div class="card" style="margin-bottom:14px">
     <% if (!fw.installed) { %>

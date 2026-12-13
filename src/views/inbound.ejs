@@ -1,4 +1,5 @@
-<%- include('head', { title: 'Inbound numbers', active: 'inbound' }) %>
+<%- include('head', { title: 'Inbound routes', active: 'inbound' }) %>
+<%- include('inbound-tabs') %>
 <%- include('flash') %>
 <%
 var e = editing || {};
@@ -19,7 +20,7 @@ function fmtDur(s){ s = Math.round(s || 0); return s >= 60 ? Math.floor(s/60) + 
 %>
 
 <div class="section">
-  <div class="sec-head"><div class="sec-title">Inbound numbers</div>
+  <div class="sec-head"><div class="sec-title">Inbound routes</div>
     <span class="muted" style="font-size:11px">Real numbers (DIDs) from any provider, answered by your IVR flows or forwarded to a PBX</span></div>
 
   <div class="card" style="margin-bottom:14px">
@@ -66,8 +67,8 @@ function fmtDur(s){ s = Math.round(s || 0); return s >= 60 ? Math.floor(s/60) + 
             <div class="muted" style="font-size:10px"><%= r.hours.open %>–<%= r.hours.close %> <%= r.hours.timezone %></div><% } %></td>
         <td class="mono"><%= live[r.id] || 0 %><%= r.maxConcurrent ? ' / ' + r.maxConcurrent : '' %></td>
         <td style="text-align:right;white-space:nowrap">
-          <a class="btn btn-sm" href="/inbound?edit=<%= r.id %>#form">Edit</a>
-          <a class="btn btn-sm" href="/inbound?rule=<%= r.id %>#calls">Calls</a>
+          <a class="btn btn-sm" href="/inbound/routes?edit=<%= r.id %>#form">Edit</a>
+          <a class="btn btn-sm" href="/inbound/cdr?route=<%= r.id %>&period=this-month">Calls</a>
           <form class="inline-form" method="post" action="/inbound/<%= r.id %>/<%= r.enabled ? 'disable' : 'enable' %>">
             <button class="btn btn-sm" type="submit"><%= r.enabled ? 'Disable' : 'Enable' %></button></form>
           <form class="inline-form" method="post" action="/inbound/<%= r.id %>/delete"
@@ -83,7 +84,7 @@ function fmtDur(s){ s = Math.round(s || 0); return s >= 60 ? Math.floor(s/60) + 
 
 <div class="section" id="form">
   <div class="sec-head"><div class="sec-title"><%= editing ? 'Edit — ' + editing.name : 'Add an inbound number' %></div>
-    <% if (editing) { %><a class="sec-link" href="/inbound#form">New number</a><% } %></div>
+    <% if (editing) { %><a class="sec-link" href="/inbound/routes#form">New number</a><% } %></div>
   <div class="card">
     <% if (!flows.length && !servers.length) { %>
       <div class="alert alert-warn">Build an IVR flow on the <a href="/ivr">IVR</a> tab or add a server on the
@@ -218,46 +219,9 @@ function fmtDur(s){ s = Math.round(s || 0); return s >= 60 ? Math.floor(s/60) + 
 
       <div style="margin-top:14px">
         <button class="btn btn-primary" type="submit">Save number</button>
-        <% if (editing) { %><a class="btn" href="/inbound">Cancel</a><% } %>
+        <% if (editing) { %><a class="btn" href="/inbound/routes">Cancel</a><% } %>
       </div>
     </form>
-  </div>
-</div>
-
-<div class="section" id="calls">
-  <div class="sec-head"><div class="sec-title">Recent inbound calls</div>
-    <div style="display:flex;gap:8px;align-items:center">
-      <select class="form-select" style="width:auto" onchange="location.href='/inbound?rule='+encodeURIComponent(this.value)+'#calls'">
-        <option value="">All numbers</option>
-        <% rules.forEach(function(r){ %><option value="<%= r.id %>" <%= filter === r.id ? 'selected' : '' %>><%= r.name %></option><% }) %>
-        <option value="unmatched" <%= filter === 'unmatched' ? 'selected' : '' %>>Refused — no rule</option>
-      </select>
-      <% if (filter) { %><a class="btn btn-sm" href="/inbound/<%= filter %>/calls.csv">CSV</a><% } %>
-      <a class="btn btn-sm" href="/voicemail">Voicemail<%= unheard ? ' (' + unheard + ' new)' : '' %></a>
-    </div></div>
-  <div class="card">
-    <% if (!recent.length) { %>
-      <div class="empty">No inbound calls yet.</div>
-    <% } else { %>
-    <table class="tbl"><thead><tr>
-      <th>When</th><th>From</th><th>To</th><th>Number</th><th>Outcome</th><th>Keys</th><th>Answered by</th><th>Length</th><th></th>
-    </tr></thead><tbody>
-    <% recent.forEach(function(c){ %>
-      <tr>
-        <td class="mono" style="font-size:11px"><%= new Date(c.at).toLocaleString('en-GB') %></td>
-        <td class="mono"><%= c.phone || 'unknown' %></td>
-        <td class="mono"><%= c.did || '' %></td>
-        <td><%= c.campaignName %></td>
-        <td><span class="pill <%= c.outcome === 'transferred' ? 'p-ok' : (c.outcome === 'voicemail' ? 'p-warn' : 'p-gray') %>"
-                  title="<%= c.result %>"><%= c.outcomeLabel %></span></td>
-        <td class="mono"><%= c.digits %></td>
-        <td><%= c.server %></td>
-        <td class="mono"><%= fmtDur(c.totalSeconds) %></td>
-        <td><% if (c.recording) { %><a class="btn btn-sm" href="/recordings/<%= c.recording %>" target="_blank">Play</a><% } %></td>
-      </tr>
-    <% }) %>
-    </tbody></table>
-    <% } %>
   </div>
 </div>
 

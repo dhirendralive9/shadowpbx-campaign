@@ -153,6 +153,31 @@ async function preflight() {
 const CONNECT_COOLDOWN_MS = 5000;
 let lastFailure = null;                     // { at, error }
 
+let everConnected = false;
+
+/**
+ * Stay registered with Asterisk at all times.
+ *
+ * Outbound calls connect on first use, which was enough while every call
+ * started here. Inbound calls start in Asterisk: the dialplan hands them to
+ * Stasis(), and if this app is not registered at that moment Stasis fails at
+ * once and the caller's provider gets a bare 603 Decline -- right after every
+ * restart, until something happened to dial out. So connect at boot, and check
+ * every few seconds that the connection is still there.
+ */
+function keepConnected(everyMs = 5000) {
+  const tick = () => {
+    if (!ARI_PASS) return;
+    connect().catch((e) => {
+      if (!keepConnected.warned) console.error(`ARI: ${e.message} (inbound calls are refused until this works; retrying)`);
+      keepConnected.warned = true;
+    }).then((c) => { if (c) keepConnected.warned = false; });
+  };
+  tick();
+  const t = setInterval(tick, everyMs);
+  if (t.unref) t.unref();
+}
+
 function connect() {
   if (!ARI_PASS) return Promise.reject(new Error('ARI_PASS is not set in .env'));
   if (clientP) return clientP;
@@ -168,6 +193,8 @@ function connect() {
       c.on('WebSocketClose', () => { clientP = null; });
       c.on('WebSocketError', () => { clientP = null; });
       await withTimeout(c.start(ARI_APP), 15000, 'registering the ARI app timed out after 15s');
+      if (lastFailure || !everConnected) console.log(`ARI: connected, app "${ARI_APP}" registered`);
+      everConnected = true;
       lastFailure = null;
       return c;
     })
@@ -1254,4 +1281,4 @@ function adoptInbound(opts, channel, client) {
   return job;
 }
 
-module.exports = { start, get, hangup, adoptInbound, REC_DIR, dialString };
+module.exports = { start, get, hangup, adoptInbound, keepConnected, REC_DIR, dialString };

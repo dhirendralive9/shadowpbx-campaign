@@ -1038,6 +1038,9 @@ agents.sync(store.load());
 // its own after a deploy is a dialler nobody trusts.
 dialer.haltAll();
 
+// Inbound calls need the ARI app registered BEFORE they arrive.
+testcall.keepConnected();
+
 /**
  * Rewrite pjsip.conf from settings at boot, and again every six hours while
  * any trunk names its inbound sources by hostname.

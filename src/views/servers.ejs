@@ -18,9 +18,9 @@
         <td><span class="pill p-gray" data-agents="<%= sv.id %>">…</span></td>
         <td><span class="pill p-gray" data-ep="server-<%= sv.id %>">—</span></td>
         <td style="text-align:right;white-space:nowrap">
-          <button class="btn btn-sm" onclick="editServer('<%= sv.id %>')">Edit</button>
-          <button class="btn btn-sm" onclick="openRouteTest('<%= sv.id %>','<%= sv.name %>','answer')">Test call</button>
-          <button class="btn btn-sm" onclick="openRouteTest('<%= sv.id %>','<%= sv.name %>','echo')">Echo test</button>
+          <button class="btn btn-sm" onclick="editServer(<%= JSON.stringify(sv.id) %>)">Edit</button>
+          <button class="btn btn-sm" onclick="openRouteTest(<%= JSON.stringify(sv.id) %>,<%= JSON.stringify(sv.name) %>,'answer')">Test call</button>
+          <button class="btn btn-sm" onclick="openRouteTest(<%= JSON.stringify(sv.id) %>,<%= JSON.stringify(sv.name) %>,'echo')">Echo test</button>
           <% if (!on) { %>
             <form class="inline-form" method="post" action="/servers/<%= sv.id %>/activate">
               <button class="btn btn-sm" type="submit">Use this</button></form>
@@ -66,8 +66,8 @@ settings.servers.forEach(function(sv){ var on = sv.id === settings.activeServerI
       </div>
       <div class="form-group">
         <label class="form-label">&nbsp;</label>
-        <button class="btn" type="button" onclick="copyRoute('<%= sv.id %>')">Copy number</button>
-        <button class="btn" type="button" onclick="refreshAgents('<%= sv.id %>')">Refresh agents</button>
+        <button class="btn" type="button" onclick="copyRoute(<%= JSON.stringify(sv.id) %>)">Copy number</button>
+        <button class="btn" type="button" onclick="refreshAgents(<%= JSON.stringify(sv.id) %>)">Refresh agents</button>
         <form class="inline-form" method="post" action="/servers/<%= sv.id %>/regenerate-route"
               onsubmit="return confirm(<%= JSON.stringify('Generate a new route number for ' + sv.name + '?\n\nCalls stop reaching its agents until you repoint the inbound route on that PBX.') %>)">
           <button class="btn btn-sm" type="submit">Regenerate</button></form>

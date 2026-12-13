@@ -103,13 +103,30 @@ const truthy = (v) => v === true || v === 'true' || v === 'on' || v === '1' || v
 const HOST = /^[A-Za-z0-9.-]{1,253}$/;            // hostname or IPv4
 const SIP_USER = /^[A-Za-z0-9._+@=-]{1,128}$/;
 const CALLER = /^\+?[0-9]{0,20}$/;
-const IP_LIST = /^[0-9A-Fa-f:.\/,\s]*$/;
+const IP_LIST = /^[0-9A-Za-z:.\/,\s-]*$/;
+/**
+ * One inbound source: an IPv4/IPv6 address, a CIDR range, or a hostname.
+ * Hostnames matter because some carriers (SignalWire) publish no IP list at
+ * all and tell you to resolve their SIP domain instead; Asterisk resolves a
+ * hostname in an identify match itself.
+ */
+const SOURCE = /^(?:[0-9.]{7,15}(?:\/\d{1,2})?|[0-9A-Fa-f:]{2,39}(?:\/\d{1,3})?|[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}\.)+[A-Za-z]{2,63})$/;
+const sourcesOf = (v) => String(v || '').split(/[\s,]+/).filter(Boolean);
+/** Carrier presets, for the form and for telling a user what a trunk is for. */
+const PROVIDERS = ['other', 'twilio', 'telnyx', 'signalwire', 'bird', 'vonage', 'sipup'];
 function checkTrunk(t) {
   if (t.host && !HOST.test(t.host)) return 'SIP host may only contain letters, digits, dots and hyphens.';
   if (t.user && !SIP_USER.test(t.user)) return 'Username contains characters a SIP account name cannot have.';
   if (t.authUser && !SIP_USER.test(t.authUser)) return 'Auth username contains characters it cannot have.';
   if (t.callerId && !CALLER.test(t.callerId)) return 'Caller ID must be digits, optionally starting with +.';
-  if (t.matchIps && !IP_LIST.test(t.matchIps)) return 'Provider IPs must be IP addresses or CIDR ranges, separated by commas.';
+  if (t.matchIps && !IP_LIST.test(t.matchIps)) return 'Inbound sources must be IP addresses, CIDR ranges or hostnames, separated by commas.';
+  for (const src of sourcesOf(t.matchIps)) {
+    if (!SOURCE.test(src)) return `"${src}" is not an IP address, CIDR range or hostname.`;
+  }
+  // A trunk with neither is nothing Asterisk can talk to or recognise.
+  if (!t.host && !sourcesOf(t.matchIps).length) {
+    return 'Give the trunk a SIP host (to place calls) or inbound sources (to receive them), or both.';
+  }
   return null;
 }
 
@@ -156,8 +173,10 @@ function saveTrunk(data) {
     // because that is what the trunks that currently work are using.
     lineSupport: truthy(Array.isArray(data.lineSupport)
       ? data.lineSupport[data.lineSupport.length - 1] : data.lineSupport),
-    // Extra IPs the provider sends from, when they differ from the SIP host.
-    matchIps: (data.matchIps || '').trim(),
+    // Where the provider's inbound calls come FROM: IPs, CIDR ranges or
+    // hostnames. The SIP host is always included; these are added to it.
+    matchIps: sourcesOf(data.matchIps).join(', '),
+    provider: PROVIDERS.includes(data.provider) ? data.provider : 'other',
     callerId: (data.callerId || '').trim(),
   };
   const bad = checkTrunk(clean);
@@ -321,5 +340,5 @@ module.exports = {
   load, persist, validate, activeTrunk, activeServer,
   saveTrunk, deleteTrunk, setActiveTrunk,
   saveServer, deleteServer, setActiveServer, regenerateRoute,
-  saveIvr, DEFAULTS, FILE, newId,
+  saveIvr, DEFAULTS, FILE, newId, sourcesOf, PROVIDERS,
 };

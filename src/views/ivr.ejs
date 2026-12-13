@@ -45,7 +45,7 @@
           <%= f.timeoutSeconds %>s wait · <%= f.maxInvalid %> wrong presses · <%= f.maxNoInput %> silent rounds</td>
         <td style="text-align:right;white-space:nowrap">
           <button class="btn btn-sm" type="button"
-                  onclick="openFlowTest('<%= f.id %>','<%= f.name %>')">Test call</button>
+                  onclick="openFlowTest(<%= JSON.stringify(f.id) %>,<%= JSON.stringify(f.name) %>)">Test call</button>
           <a class="btn btn-sm" href="/ivr?edit=<%= f.id %>">Edit</a>
           <form class="inline-form" method="post" action="/ivr/<%= f.id %>/duplicate">
             <button class="btn btn-sm" type="submit">Copy</button></form>
@@ -127,14 +127,16 @@
         <span class="muted" style="font-weight:normal">— what happens on each press</span></div>
       <table class="tbl" id="key-table"><thead><tr>
         <th style="width:70px">Key</th><th style="width:150px">Label</th>
-        <th>Audio on press</th><th>Then</th><th>Department</th><th>Hold audio</th><th style="width:110px">Wait (s)</th><th></th>
+        <th>Audio on press</th><th>Then</th><th>Department</th><th>Hold audio</th><th style="width:90px">Wait (s)</th><th>If no agent</th><th></th>
       </tr></thead><tbody id="key-body"></tbody></table>
       <button class="btn btn-sm" type="button" onclick="addKey()">+ Add a key</button>
       <span class="muted" style="font-size:11px;margin-left:8px">
         Hold audio and wait apply to a transfer: it loops while the agent's phone rings.
         <strong>Department</strong> is which PBX that key hands the call to — set a different one
         per key and a single flow serves recovery, sales and support at once. Leave it on
-        <em>campaign default</em> and the key goes wherever the campaign points.</span>
+        <em>campaign default</em> and the key goes wherever the campaign points.
+        <strong>If no agent</strong> answers in time, the key can ring a backup server for the same wait,
+        then take a voicemail (set the prompt in section 5).</span>
 
       <!-- ── 3. when it goes wrong ───────────────────────────────── -->
       <div class="form-label" style="margin-top:20px">3 · Wrong key, or no key</div>
@@ -172,6 +174,21 @@
         </div>
       </div>
 
+      <!-- ── 5. voicemail ────────────────────────────────────────── -->
+      <div class="form-label" style="margin-top:18px">5 · Voicemail
+        <span class="muted" style="font-weight:normal">— only for keys set to take one</span></div>
+      <div class="grid-3">
+        <div class="form-group" style="grid-column:span 2"><label class="form-label">Voicemail prompt</label>
+          <select class="form-select" name="voicemailAudio">
+            <%- audioOpts(editing ? editing.voicemailAudio : '', '— beep only —') %></select>
+          <span class="muted" style="font-size:11px">"Nobody is free right now — leave your name and number
+            after the tone." A beep follows; # or six seconds of silence ends the message.
+            Messages appear on the <a href="/voicemail">Voicemail</a> tab.</span></div>
+        <div class="form-group"><label class="form-label">Longest message (s)</label>
+          <input class="form-input" name="voicemailMaxSeconds" type="number" min="15" max="600"
+                 value="<%= editing && editing.voicemailMaxSeconds ? editing.voicemailMaxSeconds : 120 %>"></div>
+      </div>
+
       <div style="margin-top:16px">
         <button class="btn btn-primary" type="submit">Save flow</button>
         <% if (editing) { %><a class="btn" href="/ivr">Cancel</a><% } %>
@@ -200,8 +217,8 @@ function esc(v){ return escHtml(v); }
 var SERVERS = <%- safeJson((settings.servers||[]).map(function(s){
   return { id:s.id, name:s.name, routeNumber:s.routeNumber }; })) %>;
 
-function serverOpts(sel){
-  var out = '<option value="">Campaign default</option>';
+function serverOpts(sel, blank){
+  var out = '<option value="">' + (blank || 'Campaign default') + '</option>';
   SERVERS.forEach(function(s){
     if (!s.routeNumber) return;            // nothing to transfer to yet
     out += '<option value="' + s.id + '"' + (sel === s.id ? ' selected' : '') + '>'
@@ -228,6 +245,10 @@ function addKey(k){
     '<td><select class="form-select" name="keyServer[]">' + serverOpts(k.serverId||'') + '</select></td>' +
     '<td><select class="form-select" name="keyHoldAudio[]">' + opts(k.holdAudio) + '</select></td>' +
     '<td><input class="form-input" name="keyHoldSeconds[]" type="number" min="5" max="300" value="' + (k.holdSeconds||30) + '"></td>' +
+    '<td><select class="form-select" name="keyBackup[]" title="Ring this server next">' + serverOpts(k.backupServerId||'', 'No backup') + '</select>' +
+      '<select class="form-select" name="keyVoicemail[]" style="margin-top:4px">' +
+        '<option value="no"' + (k.voicemail ? '' : ' selected') + '>then hang up</option>' +
+        '<option value="yes"' + (k.voicemail ? ' selected' : '') + '>then voicemail</option></select></td>' +
     '<td style="text-align:right"><button class="btn btn-sm btn-danger" type="button" ' +
       'onclick="this.closest(\'tr\').remove()">Remove</button></td>';
   document.getElementById('key-body').appendChild(tr);
@@ -243,6 +264,9 @@ function syncRow(sel){
   tr.children[4].style.opacity = on ? '1' : '0.35';
   tr.children[5].style.opacity = on ? '1' : '0.35';
   tr.children[6].style.opacity = on ? '1' : '0.35';
+  tr.children[7].style.opacity = on ? '1' : '0.35';
+  tr.querySelector('[name="keyBackup[]"]').disabled = !on;
+  tr.querySelector('[name="keyVoicemail[]"]').disabled = !on;
   tr.querySelector('[name="keyServer[]"]').disabled = !on;
   tr.querySelector('[name="keyHoldAudio[]"]').disabled = !on;
   tr.querySelector('[name="keyHoldSeconds[]"]').disabled = !on;
@@ -332,6 +356,8 @@ document.getElementById('ivr-form').addEventListener('submit', function(e){
   // A disabled field posts nothing, which would misalign the parallel arrays.
   rows.forEach(function(r){
     r.querySelector('[name="keyServer[]"]').disabled = false;
+    r.querySelector('[name="keyBackup[]"]').disabled = false;
+    r.querySelector('[name="keyVoicemail[]"]').disabled = false;
     r.querySelector('[name="keyHoldAudio[]"]').disabled = false;
     r.querySelector('[name="keyHoldSeconds[]"]').disabled = false;
   });

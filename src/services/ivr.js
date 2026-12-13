@@ -32,7 +32,8 @@ const ACTIONS = {
   transfer: {
     label: 'Transfer to an agent',
     help: 'Rings a PBX route number; the queue there picks the agent. Each key can go to a '
-      + 'different server, so one flow can serve several departments.',
+      + 'different server, so one flow can serve several departments. If nobody answers it can '
+      + 'try a backup server, then take a voicemail.',
     hold: true,          // uses hold audio + how long to wait
   },
   optout: {
@@ -67,6 +68,9 @@ const DEFAULT_FLOW = {
   noInputAudio: '',          // played when the timeout expires
   maxNoInput: 2,             // how many silent rounds before giving up
   exitAudio: '',             // the last thing they hear before the hangup
+  // Voicemail, for transfer keys that ask for it when no agent answers.
+  voicemailAudio: '',        // "leave a message after the tone"
+  voicemailMaxSeconds: 120,
 };
 
 const DEFAULT_KEY = {
@@ -81,6 +85,11 @@ const DEFAULT_KEY = {
   // and the key becomes a department: press 1 for recovery, 2 for sales, 3
   // for support, each landing on a different queue.
   serverId: '',
+  // When nobody answers on that server: ring this one next (optional), then
+  // take a voicemail (optional). Both off keeps the old behaviour: exit audio
+  // and hang up.
+  backupServerId: '',
+  voicemail: false,
 };
 
 function ensure() { fs.mkdirSync(DIR, { recursive: true }); }
@@ -135,6 +144,8 @@ function parseKeys(data) {
   const holdA = asArray(data['keyHoldAudio[]'] || data.keyHoldAudio);
   const holdS = asArray(data['keyHoldSeconds[]'] || data.keyHoldSeconds);
   const servers = asArray(data['keyServer[]'] || data.keyServer);
+  const backups = asArray(data['keyBackup[]'] || data.keyBackup);
+  const vms = asArray(data['keyVoicemail[]'] || data.keyVoicemail);
 
   const out = [];
   const seen = new Set();
@@ -153,6 +164,8 @@ function parseKeys(data) {
       holdAudio: action === 'transfer' ? sound(holdA[i]) : '',
       holdSeconds: action === 'transfer' ? clamp(holdS[i], 5, 300, 30) : 30,
       serverId: action === 'transfer' ? String(servers[i] || '').trim() : '',
+      backupServerId: action === 'transfer' ? String(backups[i] || '').trim() : '',
+      voicemail: action === 'transfer' && ['yes', 'true', 'on', '1'].includes(String(vms[i] || '')),
     });
   }
   return out.sort((a, b) => a.key.localeCompare(b.key));
@@ -171,6 +184,8 @@ function save(data) {
     noInputAudio: sound(data.noInputAudio),
     maxNoInput: clamp(data.maxNoInput, 1, 5, 2),
     exitAudio: sound(data.exitAudio),
+    voicemailAudio: sound(data.voicemailAudio),
+    voicemailMaxSeconds: clamp(data.voicemailMaxSeconds, 15, 600, 120),
   };
 
   const existing = data.id ? all.find((f) => f.id === data.id) : null;
@@ -248,6 +263,17 @@ function validate(flow, servers) {
     }
   }
   if (!flow.exitAudio) out.push('exit audio, played before hanging up');
+  if (flow.keys.some((k) => k.voicemail) && !flow.voicemailAudio) {
+    out.push('a voicemail prompt — a key takes voicemail, and without one the caller hears only a beep');
+  }
+  if (Array.isArray(servers)) {
+    const known = new Set(servers.map((v) => v.id));
+    for (const k of flow.keys) {
+      if (k.backupServerId && !known.has(k.backupServerId)) {
+        out.push(`a backup server for key ${k.key} — the one it named has been deleted`);
+      }
+    }
+  }
   return out;
 }
 

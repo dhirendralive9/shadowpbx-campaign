@@ -88,6 +88,17 @@
           channels. Never applies once a call reaches an agent. 0 = no limit.</span></div>
     </div>
 
+    <input type="hidden" name="record" value="false">
+    <label class="form-label" style="display:flex;align-items:center;gap:8px;margin:14px 0 6px">
+      <input type="checkbox" name="record" value="true"
+             <%= c.ivr.record ? 'checked' : '' %>>
+      Record calls</label>
+    <div class="muted" style="font-size:11px;margin-bottom:12px">
+      Optional. Records both sides of every answered call — the menu and the conversation with the
+      agent — and links each recording from the report. Check what your clients and the law where
+      you call require before switching it on: many places need the caller told they are being
+      recorded (put that in the greeting).</div>
+
     <input type="hidden" name="detectMachines" value="false">
     <label class="form-label" style="display:flex;align-items:center;gap:8px;margin:14px 0 6px">
       <input type="checkbox" name="detectMachines" value="true"

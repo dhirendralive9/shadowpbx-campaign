@@ -1,0 +1,260 @@
+<%- include('head', { title: 'Inbound numbers', active: 'inbound' }) %>
+<%- include('flash') %>
+<%
+var e = editing || {};
+var h = e.hours || { enabled:false, timezone:'Europe/Berlin', days:['mon','tue','wed','thu','fri'], open:'09:00', close:'17:00' };
+var servers = (settings.servers || []).filter(function(s){ return s.routeNumber; });
+var trunks = settings.trunks || [];
+var nameOf = function(list, id){ var x = list.find(function(i){ return i.id === id; }); return x ? x.name : ''; };
+function audioOpts(sel, blank){
+  var out = '<option value="">' + (blank || '— none —') + '</option>';
+  files.forEach(function(f){
+    out += '<option value="' + f.soundId + '"' + (sel === f.soundId ? ' selected' : '') + '>'
+      + String(f.name).replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; })
+      + ' (' + f.seconds + 's)</option>';
+  });
+  return out;
+}
+function fmtDur(s){ s = Math.round(s || 0); return s >= 60 ? Math.floor(s/60) + 'm ' + (s%60) + 's' : s + 's'; }
+%>
+
+<div class="section">
+  <div class="sec-head"><div class="sec-title">Inbound numbers</div>
+    <span class="muted" style="font-size:11px">Real numbers (DIDs) from any provider, answered by your IVR flows or forwarded to a PBX</span></div>
+
+  <div class="card" style="margin-bottom:14px">
+    <div class="form-label">Point your numbers at this server</div>
+    <div class="muted" style="font-size:12px;line-height:1.6">
+      In your provider's portal, send each number to
+      <span class="mono"><%= sipIp ? 'sip:<number>@' + sipIp + ':5060' : 'sip:<number>@<this server’s public IP>:5060' %></span>
+      (Twilio calls this the <em>Origination URI</em>, Telnyx an <em>IP connection</em>, SignalWire a
+      <em>SIP endpoint / forwarding address</em>). Then on the <a href="/trunks">Trunks</a> tab, add or edit
+      that provider's trunk and fill in <strong>Inbound sources</strong> — calls from anywhere else are
+      refused before they reach a rule. Allow UDP 5060 and your RTP range from the provider in the firewall.
+      <% if (!sipIp) { %><br><strong>Could not detect a public IP</strong> — set <span class="mono">PUBLIC_IP</span> in .env.<% } %>
+    </div>
+  </div>
+
+  <div class="card">
+    <% if (!rules.length) { %>
+      <div class="empty">No inbound numbers yet. Add one below.</div>
+    <% } else { %>
+    <table class="tbl"><thead><tr>
+      <th>Name</th><th>Number</th><th>Trunk</th><th>What callers get</th><th>Hours</th><th>Lines</th><th></th>
+    </tr></thead><tbody>
+    <% rules.forEach(function(r){
+         var fl = flows.find(function(f){ return f.id === r.flowId; }); %>
+      <tr>
+        <td><strong><%= r.name %></strong>
+          <% if (!r.enabled) { %><span class="pill p-gray">disabled</span><% } %>
+          <% if (r.record) { %><span class="pill p-warn" title="Calls on this number are recorded">rec</span><% } %></td>
+        <td class="mono"><%= r.number || 'any number' %></td>
+        <td><%= r.trunkId ? (nameOf(trunks, r.trunkId) || 'deleted trunk') : 'any' %></td>
+        <td style="font-size:12px">
+          <% if (r.action === 'ivr') { %>IVR: <strong><%= fl ? fl.name : 'flow deleted' %></strong>
+            <div class="muted" style="font-size:11px">default server <%= nameOf(settings.servers || [], r.serverId) || 'none' %></div>
+          <% } else { %>Forward → <strong><%= nameOf(settings.servers || [], r.serverId) || 'server deleted' %></strong>
+            <div class="muted" style="font-size:11px"><%= r.ringSeconds %>s
+              <%= r.backupServerId ? '· then ' + (nameOf(settings.servers || [], r.backupServerId) || '?') : '' %>
+              <%= r.voicemail ? '· then voicemail' : '' %></div>
+          <% } %></td>
+        <td><% if (!r.hours || !r.hours.enabled) { %><span class="muted">always</span>
+          <% } else { %><span class="pill <%= open[r.id] ? 'p-ok' : 'p-gray' %>"><%= open[r.id] ? 'open' : 'closed' %></span>
+            <div class="muted" style="font-size:10px"><%= r.hours.open %>–<%= r.hours.close %> <%= r.hours.timezone %></div><% } %></td>
+        <td class="mono"><%= live[r.id] || 0 %><%= r.maxConcurrent ? ' / ' + r.maxConcurrent : '' %></td>
+        <td style="text-align:right;white-space:nowrap">
+          <a class="btn btn-sm" href="/inbound?edit=<%= r.id %>#form">Edit</a>
+          <a class="btn btn-sm" href="/inbound?rule=<%= r.id %>#calls">Calls</a>
+          <form class="inline-form" method="post" action="/inbound/<%= r.id %>/<%= r.enabled ? 'disable' : 'enable' %>">
+            <button class="btn btn-sm" type="submit"><%= r.enabled ? 'Disable' : 'Enable' %></button></form>
+          <form class="inline-form" method="post" action="/inbound/<%= r.id %>/delete"
+                onsubmit="return confirm(<%= JSON.stringify('Delete the rule for ' + r.name + '? Calls to this number will be refused.') %>)">
+            <button class="btn btn-sm btn-danger" type="submit">Delete</button></form>
+        </td>
+      </tr>
+    <% }) %>
+    </tbody></table>
+    <% } %>
+  </div>
+</div>
+
+<div class="section" id="form">
+  <div class="sec-head"><div class="sec-title"><%= editing ? 'Edit — ' + editing.name : 'Add an inbound number' %></div>
+    <% if (editing) { %><a class="sec-link" href="/inbound#form">New number</a><% } %></div>
+  <div class="card">
+    <% if (!flows.length && !servers.length) { %>
+      <div class="alert alert-warn">Build an IVR flow on the <a href="/ivr">IVR</a> tab or add a server on the
+        <a href="/servers">Servers</a> tab first — a number needs somewhere to send callers.</div>
+    <% } %>
+    <form method="post" action="/inbound/save" id="in-form">
+      <input type="hidden" name="id" value="<%= e.id || '' %>">
+      <input type="hidden" name="enabled" value="<%= e.enabled === false ? 'false' : 'true' %>">
+
+      <div class="grid-3">
+        <div class="form-group"><label class="form-label">Name</label>
+          <input class="form-input" name="name" placeholder="Recovery hotline" value="<%= e.name || '' %>"></div>
+        <div class="form-group"><label class="form-label">Number (DID)</label>
+          <input class="form-input mono" name="number" id="in-number" placeholder="18001001001" value="<%= e.number || '' %>">
+          <span class="muted" style="font-size:11px">With country code. Matched however the carrier writes it —
+            <span class="mono">+1 800…</span>, <span class="mono">1800…</span> or <span class="mono">800…</span>.</span>
+          <input type="hidden" name="anyNumber" value="false">
+          <label class="muted" style="display:flex;gap:6px;align-items:center;font-size:11px;margin-top:4px">
+            <input type="checkbox" name="anyNumber" id="in-any" value="true" <%= editing && !e.number ? 'checked' : '' %>>
+            Any number on the trunk below (catch-all)</label></div>
+        <div class="form-group"><label class="form-label">Arrives on trunk</label>
+          <select class="form-select" name="trunkId">
+            <option value="">Any trunk</option>
+            <% trunks.forEach(function(t){ %>
+              <option value="<%= t.id %>" <%= e.trunkId === t.id ? 'selected' : '' %>><%= t.name %></option>
+            <% }) %></select>
+          <span class="muted" style="font-size:11px">Pin it when two providers could deliver the same number.</span></div>
+      </div>
+
+      <div class="form-label" style="margin-top:12px">What callers get</div>
+      <div class="grid-3">
+        <div class="form-group"><label class="form-label">Action</label>
+          <select class="form-select" name="action" id="in-action" onchange="syncForm()">
+            <option value="ivr" <%= e.action !== 'forward' ? 'selected' : '' %>>Play an IVR flow</option>
+            <option value="forward" <%= e.action === 'forward' ? 'selected' : '' %>>Forward straight to a PBX</option>
+          </select></div>
+        <div class="form-group" data-for="ivr"><label class="form-label">IVR flow</label>
+          <select class="form-select" name="flowId">
+            <option value="">— pick a flow —</option>
+            <% flows.forEach(function(f){ %>
+              <option value="<%= f.id %>" <%= e.flowId === f.id ? 'selected' : '' %>><%= f.name %></option>
+            <% }) %></select>
+          <span class="muted" style="font-size:11px">The same flows campaigns use. Backup server and voicemail
+            are set per key on the flow.</span></div>
+        <div class="form-group"><label class="form-label" id="in-server-label">Default server</label>
+          <select class="form-select" name="serverId">
+            <option value="">— none —</option>
+            <% servers.forEach(function(s){ %>
+              <option value="<%= s.id %>" <%= e.serverId === s.id ? 'selected' : '' %>><%= s.name %> — <%= s.routeNumber %></option>
+            <% }) %></select>
+          <span class="muted" style="font-size:11px" data-for="ivr">Where a flow key with no department of its own sends the caller.</span></div>
+      </div>
+
+      <div class="grid-3" data-for="forward">
+        <div class="form-group"><label class="form-label">While it rings</label>
+          <select class="form-select" name="holdAudio"><%- audioOpts(e.holdAudio, 'Ringback tone') %></select></div>
+        <div class="form-group"><label class="form-label">Ring for (s)</label>
+          <input class="form-input" name="ringSeconds" type="number" min="10" max="300" value="<%= e.ringSeconds || 30 %>"></div>
+        <div class="form-group"><label class="form-label">If nobody answers, try</label>
+          <select class="form-select" name="backupServerId">
+            <option value="">— no backup server —</option>
+            <% servers.forEach(function(s){ %>
+              <option value="<%= s.id %>" <%= e.backupServerId === s.id ? 'selected' : '' %>><%= s.name %> — <%= s.routeNumber %></option>
+            <% }) %></select></div>
+        <div class="form-group"><label class="form-label">Then</label>
+          <input type="hidden" name="voicemail" value="false">
+          <label style="display:flex;gap:6px;align-items:center;font-size:12px">
+            <input type="checkbox" name="voicemail" value="true" <%= e.voicemail ? 'checked' : '' %>> Take a voicemail</label>
+          <span class="muted" style="font-size:11px">Otherwise the call ends.</span></div>
+        <div class="form-group"><label class="form-label">Voicemail prompt</label>
+          <select class="form-select" name="voicemailAudio"><%- audioOpts(e.voicemailAudio, '— beep only —') %></select></div>
+        <div class="form-group"><label class="form-label">Longest message (s)</label>
+          <input class="form-input" name="voicemailMaxSeconds" type="number" min="15" max="600" value="<%= e.voicemailMaxSeconds || 120 %>"></div>
+      </div>
+
+      <div class="form-label" style="margin-top:12px">Open hours <span class="muted" style="font-weight:normal">— optional</span></div>
+      <input type="hidden" name="hoursEnabled" value="false">
+      <label style="display:flex;gap:6px;align-items:center;font-size:12px;margin-bottom:8px">
+        <input type="checkbox" name="hoursEnabled" id="in-hours" value="true" <%= h.enabled ? 'checked' : '' %> onchange="syncForm()">
+        Only answer during set hours</label>
+      <div class="grid-3" data-for="hours">
+        <div class="form-group"><label class="form-label">Time zone</label>
+          <input class="form-input" name="timezone" value="<%= h.timezone %>" placeholder="Europe/Berlin">
+          <span class="muted" style="font-size:11px">A name like Europe/Berlin or America/New_York.</span></div>
+        <div class="form-group"><label class="form-label">Open – close</label>
+          <div style="display:flex;gap:6px">
+            <input class="form-input" type="time" name="open" value="<%= h.open %>">
+            <input class="form-input" type="time" name="close" value="<%= h.close %>"></div>
+          <span class="muted" style="font-size:11px">A window past midnight (22:00–06:00) works.</span></div>
+        <div class="form-group"><label class="form-label">Days</label>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;font-size:12px">
+          <% ['mon','tue','wed','thu','fri','sat','sun'].forEach(function(d){ %>
+            <label><input type="checkbox" name="days" value="<%= d %>" <%= (h.days||[]).indexOf(d) >= 0 ? 'checked' : '' %>> <%= d %></label>
+          <% }) %></div></div>
+        <div class="form-group"><label class="form-label">Closed message</label>
+          <select class="form-select" name="closedAudio"><%- audioOpts(e.closedAudio) %></select></div>
+        <div class="form-group"><label class="form-label">When closed</label>
+          <input type="hidden" name="closedVoicemail" value="false">
+          <label style="display:flex;gap:6px;align-items:center;font-size:12px">
+            <input type="checkbox" name="closedVoicemail" value="true" <%= e.closedVoicemail ? 'checked' : '' %>>
+            Take a voicemail after the message</label></div>
+      </div>
+
+      <div class="form-label" style="margin-top:12px">Options</div>
+      <div class="grid-3">
+        <div class="form-group"><label class="form-label">Simultaneous calls</label>
+          <input class="form-input" name="maxConcurrent" type="number" min="0" max="1000" value="<%= e.maxConcurrent || 0 %>">
+          <span class="muted" style="font-size:11px">0 = no limit. Extra callers get a busy signal.</span></div>
+        <div class="form-group" style="grid-column:span 2"><label class="form-label">Recording</label>
+          <input type="hidden" name="record" value="false">
+          <label style="display:flex;gap:6px;align-items:center;font-size:12px">
+            <input type="checkbox" name="record" value="true" <%= e.record ? 'checked' : '' %>> Record calls to this number</label>
+          <span class="muted" style="font-size:11px">Optional and off by default. Both sides, from answer to hang-up;
+            each recording is linked from the call list below. Many places require callers to be told —
+            say so in the greeting.</span></div>
+      </div>
+
+      <div style="margin-top:14px">
+        <button class="btn btn-primary" type="submit">Save number</button>
+        <% if (editing) { %><a class="btn" href="/inbound">Cancel</a><% } %>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="section" id="calls">
+  <div class="sec-head"><div class="sec-title">Recent inbound calls</div>
+    <div style="display:flex;gap:8px;align-items:center">
+      <select class="form-select" style="width:auto" onchange="location.href='/inbound?rule='+encodeURIComponent(this.value)+'#calls'">
+        <option value="">All numbers</option>
+        <% rules.forEach(function(r){ %><option value="<%= r.id %>" <%= filter === r.id ? 'selected' : '' %>><%= r.name %></option><% }) %>
+        <option value="unmatched" <%= filter === 'unmatched' ? 'selected' : '' %>>Refused — no rule</option>
+      </select>
+      <% if (filter) { %><a class="btn btn-sm" href="/inbound/<%= filter %>/calls.csv">CSV</a><% } %>
+      <a class="btn btn-sm" href="/voicemail">Voicemail<%= unheard ? ' (' + unheard + ' new)' : '' %></a>
+    </div></div>
+  <div class="card">
+    <% if (!recent.length) { %>
+      <div class="empty">No inbound calls yet.</div>
+    <% } else { %>
+    <table class="tbl"><thead><tr>
+      <th>When</th><th>From</th><th>To</th><th>Number</th><th>Outcome</th><th>Keys</th><th>Answered by</th><th>Length</th><th></th>
+    </tr></thead><tbody>
+    <% recent.forEach(function(c){ %>
+      <tr>
+        <td class="mono" style="font-size:11px"><%= new Date(c.at).toLocaleString('en-GB') %></td>
+        <td class="mono"><%= c.phone || 'unknown' %></td>
+        <td class="mono"><%= c.did || '' %></td>
+        <td><%= c.campaignName %></td>
+        <td><span class="pill <%= c.outcome === 'transferred' ? 'p-ok' : (c.outcome === 'voicemail' ? 'p-warn' : 'p-gray') %>"
+                  title="<%= c.result %>"><%= c.outcomeLabel %></span></td>
+        <td class="mono"><%= c.digits %></td>
+        <td><%= c.server %></td>
+        <td class="mono"><%= fmtDur(c.totalSeconds) %></td>
+        <td><% if (c.recording) { %><a class="btn btn-sm" href="/recordings/<%= c.recording %>" target="_blank">Play</a><% } %></td>
+      </tr>
+    <% }) %>
+    </tbody></table>
+    <% } %>
+  </div>
+</div>
+
+<script>
+function syncForm(){
+  var a = document.getElementById('in-action').value;
+  document.querySelectorAll('[data-for="ivr"]').forEach(function(el){ el.style.display = a === 'ivr' ? '' : 'none'; });
+  document.querySelectorAll('[data-for="forward"]').forEach(function(el){ el.style.display = a === 'forward' ? '' : 'none'; });
+  document.getElementById('in-server-label').textContent = a === 'forward' ? 'Forward to' : 'Default server';
+  document.querySelectorAll('[data-for="hours"]').forEach(function(el){
+    el.style.display = document.getElementById('in-hours').checked ? '' : 'none'; });
+  var any = document.getElementById('in-any').checked, num = document.getElementById('in-number');
+  num.disabled = any; if (any) num.value = '';
+}
+document.getElementById('in-any').addEventListener('change', syncForm);
+syncForm();
+</script>
+<%- include('foot') %>

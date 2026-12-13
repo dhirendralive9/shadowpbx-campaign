@@ -54,6 +54,12 @@ const OUTCOMES = {
   'no-agent': 'Pressed 1 but no agent free',
   blocked: 'Not dialled — system or carrier',
   machine: 'Answering machine',
+  voicemail: 'Left a voicemail',
+  'caller-hangup': 'Caller hung up',
+  closed: 'Outside open hours',
+  unmatched: 'No rule for this number',
+  'busy-limit': 'Refused — all lines in use',
+  'menu-ended': 'Chose a menu option',
 };
 const outcomeLabel = (k) => OUTCOMES[k] || k || '';
 
@@ -83,6 +89,11 @@ function record(entry) {
       result: entry.result || '',
       path: Array.isArray(entry.path) ? entry.path.join(' > ') : (entry.path || ''),
       jobId: entry.jobId || '',
+      // Inbound calls: which of our numbers was dialled. Campaign calls: ''.
+      direction: entry.direction || 'outbound',
+      did: entry.did || '',
+      // "<day>/<job>" under the recordings folder when the call was recorded.
+      recording: /^\d{4}-\d{2}-\d{2}\/[a-f0-9]{6,32}$/.test(entry.recording || '') ? entry.recording : '',
     };
     const dir = dirFor(row.campaignId);
     fs.mkdirSync(dir, { recursive: true });
@@ -222,6 +233,8 @@ const CSV_COLUMNS = [
   ['totalSeconds', 'Total seconds'], ['attempt', 'Attempt'],
   ['trunk', 'Trunk'], ['route', 'Agent route'],
   ['hangupCause', 'Hangup cause'], ['result', 'Detail'], ['path', 'Path'],
+  ['did', 'Number dialled (inbound)'], ['server', 'Answered by'],
+  ['recording', 'Recording'],
 ];
 
 /**

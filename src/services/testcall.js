@@ -66,6 +66,8 @@ const NO_ANSWER_MS = 120000;         // placed but never answered (Asterisk stop
 const AGENT_STUCK_MS = 360000;       // in "ringing agent" this long = hung
 const MENU_CEILING_S = 900;          // menu limit when the campaign sets none
 const WATCHDOG_TICK_MS = 5000;
+// MixMonitor output, one dated folder per day: <REC_DIR>/2026-12-13/<job>.wav
+const REC_DIR = process.env.RECORDINGS_DIR || '/var/spool/asterisk/monitor/campaign';
 
 // How many FINISHED jobs to keep for the UI to show. Live jobs are never
 // counted against this.
@@ -234,6 +236,23 @@ async function onStasisStart(event, channel) {
     return owner._onAmd(args[2] || 'NOTSURE', args[3] || '');
   }
 
+  // A call from a carrier to one of our numbers: the inbound rules decide.
+  if (args[0] === 'inbound') {
+    return require('./inbound').handle(event, channel, client);
+  }
+
+  // Back from the recording hop. A late return (we already moved on without
+  // it) carries on in Stasis untouched -- the call is still live.
+  if (args[0] === 'rec') {
+    const owner = jobs.get(args[1]);
+    if (!owner || owner.finished) {
+      try { await channel.hangup(); } catch (e) {}
+      return;
+    }
+    if (owner._onRec) owner._onRec();
+    return;
+  }
+
   if (args[0] !== 'test') {
     // Nothing of ours started this channel: an inbound call landing in a
     // Stasis context, or a stale reference. Returning without a hangup left
@@ -319,6 +338,8 @@ async function onStasisStart(event, channel) {
       }
     }
 
+    if (job.record) await startRecording(job, channel);
+    if (job.finished) return;
     await runFlow(job, channel, client);
     return;
   }
@@ -437,7 +458,7 @@ async function playInterruptible(job, channel, sound) {
     const finish = () => { if (!done) { done = true; clearInterval(poll); resolve(); } };
     pb.once('PlaybackFinished', finish);
     const poll = setInterval(() => {
-      if (job._queue.length || job.finished) {
+      if (job._queue.length || job.finished || job._cutPlayback) {
         try { pb.stop(); } catch (e) {}
         finish();
       }
@@ -486,22 +507,38 @@ function serverFor(job, key) {
   };
 }
 
+/**
+ * Every server a key may ring, in order: its own (or the campaign's), then
+ * the backup if one is set and it is actually a different PBX.
+ */
+function targetsFor(job, key) {
+  const out = [];
+  const primary = serverFor(job, key);
+  if (primary.endpoint && primary.routeNumber) out.push({ ...primary, role: 'primary' });
+  const b = key && key.backupServerId && job.servers ? job.servers[key.backupServerId] : null;
+  if (b && b.endpoint && b.routeNumber && b.endpoint !== primary.endpoint) {
+    out.push({ ...b, role: 'backup', fellBack: false });
+  }
+  return out;
+}
+
 async function doTransfer(job, channel, client, key) {
-  const target = serverFor(job, key);
-  if (!target.endpoint || !target.routeNumber) {
+  const targets = targetsFor(job, key);
+  if (!targets.length) {
+    if (key && key.voicemail) return runVoicemail(job, channel, client, key);
     finish(job, false, 'Key pressed, but this module has no server to transfer to. '
       + 'Add one on the Servers tab, and pick it on the campaign or the IVR key.');
     try { await channel.hangup(); } catch (e) {}
     return;
   }
-  if (target.fellBack) {
-    log(job, `The server this key named is gone — using ${target.name || 'the campaign default'}`);
+  if (targets[0].fellBack) {
+    log(job, `The server this key named is gone — using ${targets[0].name || 'the campaign default'}`);
   }
-  log(job, `Transferring to ${target.name || 'the campaign server'} (${target.routeNumber})`);
 
   const bridge = client.Bridge();
   try { await bridge.create({ type: 'mixing' }); } catch (e) {
     finish(job, false, `Could not create the bridge: ${e.message}`);
+    try { await channel.hangup(); } catch (err) {}
     return;
   }
 
@@ -549,73 +586,211 @@ async function doTransfer(job, channel, client, key) {
   }, 2000);
   if (job._watch.unref) job._watch.unref();
 
-  const agentReady = new Promise((resolve) => {
-    job._onAgent = async (agentChan) => {
-      job._agentChan = agentChan;
-      agentChan.once('ChannelDestroyed', () => teardown('Agent'));
-      agentChan.once('StasisEnd', () => teardown('Agent'));
-      try {
-        await agentChan.answer();
-        await bridge.addChannel({ channel: [channel.id, agentChan.id] });
-        agentUp = true;
-        log(job, 'Agent answered — legs bridged', 'bridged');
-      } catch (e) {
-        log(job, `Could not bridge: ${e.message}`);
-      }
-      resolve(agentChan);
-    };
-  });
+  let lastProblem = '';
+  const waitS = key.holdSeconds || job.agentRingSeconds;
 
-  log(job, `Ringing ${target.routeNumber} on ${target.name || 'the PBX'} `
-    + `(up to ${job.agentRingSeconds}s)`, 'ringing-agent');
-  const agent = client.Channel();
-  try {
-    await withTimeout(agent.originate({
-      endpoint: dialString(target.endpoint, target.routeNumber, 'plain'),
-      app: ARI_APP,
-      appArgs: `agent,${job.id}`,
-      // The agent must see who is calling. Without this the leg is placed with
-      // no caller id and the phone shows "anonymous", which is useless on a
-      // screen pop and makes a callback impossible.
-      callerId: job.number,
-      timeout: job.agentRingSeconds,
-    }), ORIGINATE_MS, 'Asterisk did not accept the agent call within 20s');
-  } catch (e) {
-    try { await agent.hangup(); } catch (err) {}
-    finish(job, false, `Could not ring the agent: ${e.message}`);
-    try { await channel.hangup(); } catch (err) {}
-    return;
-  }
+  // Primary first, then the backup. Each gets the full wait.
+  for (const target of targets) {
+    if (job.finished || job._torn) break;
+    const backup = target.role === 'backup';
+    if (backup) job.path.push('backup');
+    log(job, backup
+      ? `No answer — trying the backup, ${target.name || 'server'} (${target.routeNumber})`
+      : `Transferring to ${target.name || 'the campaign server'} (${target.routeNumber})`);
 
-  // Hold audio loops while it rings; the race ends when either the agent
-  // answers or the ring timer runs out.
-  const holdLoop = (async () => {
-    while (!agentUp && !job.finished) {
-      if (!key.holdAudio) { await sleep(300); continue; }
-      await playInterruptible(job, channel, key.holdAudio);
-      job._queue.length = 0;                      // keys pressed on hold mean nothing
+    const agentReady = new Promise((resolve) => {
+      job._onAgent = async (agentChan) => {
+        job._onAgent = null;                      // one answer per attempt
+        try {
+          await agentChan.answer();
+          await bridge.addChannel({ channel: [channel.id, agentChan.id] });
+          // Only a bridged agent leg is tied to the lead's fate. Registering
+          // these before the bridge meant a leg that answered but could not
+          // be bridged took the waiting caller down with it when it was
+          // hung up.
+          job._agentChan = agentChan;
+          agentChan.once('ChannelDestroyed', () => teardown('Agent'));
+          agentChan.once('StasisEnd', () => teardown('Agent'));
+          agentUp = true;
+          job.transferredTo = target.name || target.routeNumber;
+          log(job, `Agent answered${backup ? ' on the backup' : ''} — legs bridged`, 'bridged');
+        } catch (e) {
+          log(job, `Could not bridge: ${e.message}`);
+          try { await agentChan.hangup(); } catch (err) {}
+        }
+        resolve(agentChan);
+      };
+    });
+
+    log(job, `Ringing ${target.routeNumber} on ${target.name || 'the PBX'} (up to ${waitS}s)`,
+      backup ? 'ringing-backup' : 'ringing-agent');
+    const agent = client.Channel();
+    try {
+      await withTimeout(agent.originate({
+        endpoint: dialString(target.endpoint, target.routeNumber, 'plain'),
+        app: ARI_APP,
+        appArgs: `agent,${job.id}`,
+        // The agent must see who is calling. Without this the leg is placed with
+        // no caller id and the phone shows "anonymous", which is useless on a
+        // screen pop and makes a callback impossible.
+        callerId: job.number,
+        timeout: waitS,
+      }), ORIGINATE_MS, 'Asterisk did not accept the agent call within 20s');
+    } catch (e) {
+      job._onAgent = null;
+      try { await agent.hangup(); } catch (err) {}
+      lastProblem = `Could not ring ${target.name || target.routeNumber}: ${e.message}.`;
+      log(job, lastProblem);
+      continue;                                   // the backup may still work
     }
-  })();
 
-  const timer = sleep((key.holdSeconds || job.agentRingSeconds) * 1000);
-  await Promise.race([agentReady, timer]);
-  await Promise.resolve(holdLoop).catch(() => {});
+    // Hold audio loops while it rings -- or, on an inbound call with no hold
+    // audio, the caller hears a ringback tone rather than dead air. The loop
+    // MUST end when the wait does: it used to run until an agent answered or
+    // the job finished, so a transfer nobody picked up sat in "ringing agent"
+    // until the watchdog came for it, holding the line the whole time.
+    let waitOver = false;
+    let ringing = false;
+    const holdLoop = (async () => {
+      while (!agentUp && !job.finished && !waitOver) {
+        if (!key.holdAudio) {
+          if (job.inbound && !ringing) {
+            ringing = true;
+            try { await channel.ring(); } catch (e) {}
+          }
+          await sleep(300);
+          continue;
+        }
+        await playInterruptible(job, channel, key.holdAudio);
+        job._queue.length = 0;                    // keys pressed on hold mean nothing
+      }
+      if (ringing) { try { await channel.ringStop(); } catch (e) {} }
+    })();
 
-  if (!agentUp) {
+    await Promise.race([agentReady, sleep(waitS * 1000)]);
+    waitOver = true;
+    job._cutPlayback = true;                      // stop hold audio mid-file
+    await holdLoop.catch(() => {});
+    job._cutPlayback = false;
+
+    if (agentUp) {
+      if (backup) job.path.push('backup answered');
+      return finish(job, true, job.inbound
+        ? `Connected to ${target.name || 'an agent'}${backup ? ' (backup)' : ''}.`
+        : `Pressed ${key.key} → transferred${backup ? ' to the backup' : ''}. The lead and the `
+          + 'agent are bridged: talk to each other, and hang up when you are done. That is the '
+          + 'whole press-1 path working.');
+    }
+    job._onAgent = null;                          // a late answer must not bridge now
     try { await agent.hangup(); } catch (e) {}
-    log(job, 'No agent answered');
-    await playInterruptible(job, channel, job.flow.exitAudio);
-    finish(job, false,
-      `Nobody answered on ${target.routeNumber}${target.name ? ' (' + target.name + ')' : ''} `
-      + `within ${key.holdSeconds || job.agentRingSeconds}s. `
-      + 'The flow worked; the queue had no one free, or the inbound route points somewhere quiet.');
-    try { await channel.hangup(); } catch (e) {}
-    return;
+    job.path.push(backup ? 'backup no answer' : 'noagent');
+    lastProblem = `Nobody answered on ${target.routeNumber}`
+      + `${target.name ? ' (' + target.name + ')' : ''} within ${waitS}s.`;
+    log(job, lastProblem);
   }
 
-  finish(job, true,
-    `Pressed ${key.key} → transferred. The lead and the agent are bridged: talk to each other, `
-    + 'and hang up when you are done. That is the whole press-1 path working.');
+  try { await bridge.destroy(); } catch (e) {}
+  if (job.finished) return;
+  if (job._torn) return finish(job, false, 'The caller hung up while waiting for an agent.');
+
+  if (key.voicemail) return runVoicemail(job, channel, client, key);
+
+  await playInterruptible(job, channel, job.flow && job.flow.exitAudio);
+  finish(job, false, `${lastProblem} The flow worked; the queue had no one free, `
+    + 'or the inbound route points somewhere quiet.');
+  try { await channel.hangup(); } catch (e) {}
+}
+
+/**
+ * Take a message: prompt, beep, record until silence, # or the limit.
+ *
+ * Recorded by Asterisk (ARI channel.record) so the audio never passes through
+ * this process. A caller who hangs up during the prompt leaves nothing; a
+ * recording under a second is that same hang-up and is not kept.
+ */
+async function runVoicemail(job, channel, client, key) {
+  const f = job.flow || {};
+  const prompt = (key && key.voicemailAudio) || f.voicemailAudio;
+  const maxS = (key && key.voicemailMaxSeconds) || f.voicemailMaxSeconds || 120;
+  job.path.push('voicemail');
+  log(job, 'No agent — taking a voicemail', 'voicemail');
+  if (prompt) await playInterruptible(job, channel, prompt);
+  job._queue.length = 0;
+  if (job.finished) return;
+
+  const voicemail = require('./voicemail');
+  const name = voicemail.recordingName(job.id);
+  const t0 = Date.now();
+  let seconds = 0;
+  try {
+    const rec = client.LiveRecording(name);
+    const done = new Promise((resolve) => {
+      let settled = false;
+      const end = (v) => { if (!settled) { settled = true; clearTimeout(timer); resolve(v); } };
+      const timer = setTimeout(() => end((Date.now() - t0) / 1000), (maxS + 20) * 1000);
+      rec.once('RecordingFinished', (e) => end(
+        (e && e.recording && e.recording.duration) || (Date.now() - t0) / 1000));
+      rec.once('RecordingFailed', () => end(-1));
+    });
+    await withTimeout(channel.record({
+      name, format: 'wav', maxDurationSeconds: maxS, maxSilenceSeconds: 6,
+      ifExists: 'overwrite', beep: true, terminateOn: '#',
+    }, rec), ARI_CALL_MS, 'Asterisk did not start the recording');
+    log(job, `Recording a message (up to ${maxS}s, # to finish)`);
+    seconds = await done;
+  } catch (e) {
+    log(job, `Voicemail failed: ${e.message}`);
+    seconds = -1;
+  }
+
+  if (seconds >= 1) {
+    voicemail.add({ id: job.id, ...(job.vmMeta || {}), caller: job.number,
+      key: key && key.key, seconds });
+    job.voicemailSeconds = Math.round(seconds);
+    if (!job.finished) await playInterruptible(job, channel, f.exitAudio);
+    finish(job, false, `Left a voicemail (${Math.round(seconds)}s).`);
+  } else {
+    finish(job, false, seconds < 0
+      ? 'No agent answered, and the voicemail could not be recorded.'
+      : 'No agent answered; the caller hung up without leaving a message.');
+  }
+  try { await channel.hangup(); } catch (e) {}
+}
+
+/**
+ * Start recording the whole call (both directions) with MixMonitor.
+ *
+ * ARI has no MixMonitor, so the channel takes the same short round trip out
+ * of Stasis that AMD does (see [record-start] in extensions.conf). Fails open:
+ * if it does not come back in time, the call goes on unrecorded.
+ */
+function startRecording(job, channel) {
+  return new Promise((resolve) => {
+    const day = new Date().toISOString().slice(0, 10);
+    const rel = `${day}/${job.id}`;
+    let settled = false;
+    const settle = (ok) => {
+      if (settled) return;
+      settled = true;
+      job._onRec = null;
+      if (ok) { job.recording = rel; log(job, 'Recording this call'); }
+      else log(job, 'Could not start the recording — the call continues unrecorded');
+      resolve(ok);
+    };
+    const timer = setTimeout(() => settle(false), 6000);
+    job._onRec = () => { clearTimeout(timer); settle(true); };
+    (async () => {
+      try {
+        await channel.setChannelVar({ variable: 'STASIS_JOB', value: job.id });
+        await channel.setChannelVar({ variable: 'STASIS_APP', value: ARI_APP });
+        await channel.setChannelVar({ variable: 'REC_FILE', value: `${REC_DIR}/${rel}.wav` });
+        await channel.continueInDialplan({ context: 'record-start', extension: 's', priority: 1 });
+      } catch (e) {
+        clearTimeout(timer);
+        settle(false);
+      }
+    })();
+  });
 }
 
 /**
@@ -767,7 +942,7 @@ function causeText(code) {
   return m[code] || '';
 }
 
-function start(opts) {
+function makeJob(opts) {
   const job = {
     id: newId(),
     number: opts.number,
@@ -791,6 +966,13 @@ function start(opts) {
     // the UI does not care and passes nothing.
     onFinish: typeof opts.onFinish === 'function' ? opts.onFinish : null,
     meta: opts.meta || null,
+    // Optional: record the whole call (MixMonitor). Off unless asked for.
+    record: !!opts.record,
+    recording: '',                  // set to "<day>/<job>" once recording starts
+    inbound: !!opts.inbound,
+    did: opts.did || '',
+    // Who a voicemail is filed under: { source, sourceId, sourceName, did }.
+    vmMeta: opts.vmMeta || null,
     // mode 'flow': the whole IVR, run for real against one number.
     flow: opts.flow || null,
     serverEndpoint: opts.serverEndpoint || '',
@@ -836,6 +1018,11 @@ function start(opts) {
   job._dog = setInterval(() => { watchdog(job).catch(() => {}); }, WATCHDOG_TICK_MS);
   if (job._dog.unref) job._dog.unref();
   reap();
+  return job;
+}
+
+function start(opts) {
+  const job = makeJob(opts);
   run(job);
   return job;
 }
@@ -960,7 +1147,8 @@ async function watchdog(job) {
     }
 
     // Stuck ringing the agent well past any ring/hold time.
-    if (job.state === 'ringing-agent' && now - (job.stateAt || now) > AGENT_STUCK_MS) {
+    if ((job.state === 'ringing-agent' || job.state === 'ringing-backup')
+        && now - (job.stateAt || now) > AGENT_STUCK_MS) {
       await dropChannels(job);
       return finish(job, false,
         `Cleared by watchdog: rang the agent for ${Math.round((now - job.stateAt) / 1000)}s with no result.`);
@@ -969,7 +1157,8 @@ async function watchdog(job) {
     // Absolute ceiling. A bridged call finishes the job, so nothing still in
     // here is a live conversation -- only a menu, a hold or something hung.
     const menuS = job.maxCallSeconds > 0 ? job.maxCallSeconds : MENU_CEILING_S;
-    if (age > (menuS + 420) * 1000) {
+    // Room for two full rings (primary, backup) and a voicemail on top.
+    if (age > (menuS + 900) * 1000) {
       await dropChannels(job);
       return finish(job, false,
         `Cleared by watchdog after ${secs}s: the call never reached an outcome.`);
@@ -999,4 +1188,70 @@ async function hangup(id) {
   return true;
 }
 
-module.exports = { start, get, hangup };
+/**
+ * Take over an inbound call that is already in Stasis.
+ *
+ * The same engine as a campaign call from the moment of answer: the same
+ * flow runner, transfer, backup and voicemail. Returns the job at once so the
+ * caller can count it; the call itself runs on in the background.
+ *
+ * opts beyond start():
+ *   forwardKey  -- skip the menu and transfer straight away using this key
+ *   closed      -- { audio, voicemail } outside open hours
+ */
+function adoptInbound(opts, channel, client) {
+  const job = makeJob({ ...opts, mode: 'flow', inbound: true });
+  job.channelId = channel.id;
+  job._leadChanId = channel.id;
+  job._originated = true;                         // nothing to originate
+  job.answeredAt = Date.now();
+
+  channel.on('ChannelDtmfReceived', (evt) => {
+    job.digits.push(evt.digit);
+    job._queue.push(evt.digit);
+  });
+  // A caller hanging up mid-menu must end the job now, not after the menu's
+  // timers run out against a dead channel.
+  channel.once('ChannelDestroyed', () => {
+    if (job.finished) return;
+    job.callerHungUp = true;
+    job.path.push('caller hung up');
+    finish(job, false, `The caller hung up (${job.state}).`);
+  });
+
+  (async () => {
+    log(job, `Incoming call from ${job.number || 'an unknown number'} to ${job.did || 'this line'}`,
+      'answered');
+    try {
+      await withTimeout(channel.answer(), ARI_CALL_MS, 'Asterisk did not confirm the answer within 10s');
+    } catch (e) {
+      try { await channel.hangup(); } catch (err) {}
+      return finish(job, false, `Answer failed: ${e.message}`);
+    }
+    if (job.record) await startRecording(job, channel);
+    if (job.finished) return;
+
+    if (opts.closed) {
+      job.path.push('closed');
+      log(job, 'Outside open hours');
+      await playInterruptible(job, channel, opts.closed.audio);
+      if (opts.closed.voicemail) {
+        return runVoicemail(job, channel, client, { voicemail: true, key: '' });
+      }
+      finish(job, false, 'Outside open hours — played the closed message.');
+      try { await channel.hangup(); } catch (e) {}
+      return;
+    }
+    if (opts.forwardKey) {
+      job.path.push('forward → transfer');
+      return doTransfer(job, channel, client, opts.forwardKey);
+    }
+    return runFlow(job, channel, client);
+  })().catch(async (e) => {
+    if (!job.finished) finish(job, false, `Inbound handling failed: ${e.message}`);
+    try { await channel.hangup(); } catch (err) {}
+  });
+  return job;
+}
+
+module.exports = { start, get, hangup, adoptInbound, REC_DIR, dialString };

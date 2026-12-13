@@ -94,7 +94,8 @@
         <td class="mono"><%= r.totalSeconds %>s</td>
         <td class="mono"><%= r.attempt %></td>
         <td class="muted" style="font-size:11px;max-width:380px"><%= r.result %><%
-          if (r.hangupCause) { %> <span class="mono">(cause <%= r.hangupCause %>)</span><% } %></td>
+          if (r.hangupCause) { %> <span class="mono">(cause <%= r.hangupCause %>)</span><% } %><%
+          if (r.recording) { %> <a class="btn btn-sm" href="/recordings/<%= r.recording %>" target="_blank">Play recording</a><% } %></td>
       </tr>
     <% }); %>
     </tbody></table>

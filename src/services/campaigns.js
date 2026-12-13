@@ -47,6 +47,9 @@ const DEFAULT_IVR = {
   // minutes by somebody who pressed nothing is the expensive failure mode on
   // a trunk with a channel limit. 0 = no ceiling.
   maxCallSeconds: 90,
+  // Record every call (both directions, IVR and conversation). Off unless a
+  // client asks for it: recordings are personal data and fill the disk.
+  record: false,
 };
 
 const DEFAULT_PACING = {
@@ -125,6 +128,7 @@ function save(data) {
       agentRingSeconds: clamp(data.agentRingSeconds, 10, 120, 30),
       detectMachines: truthyBox(data.detectMachines),
       maxCallSeconds: clamp(data.maxCallSeconds, 0, 600, 90),
+      record: truthyBox(data.record),
     },
     pacing: {
       ...DEFAULT_PACING,

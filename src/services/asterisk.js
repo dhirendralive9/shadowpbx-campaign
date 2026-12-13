@@ -166,8 +166,13 @@ bind = 0.0.0.0:5060
   };
 
   for (const t of s.trunks || []) {
-    if (!t.host || !t.user) continue;
+    // A trunk needs a host to place calls, or inbound sources to receive them.
+    // An inbound-only DID provider (a number delivered from a carrier you
+    // never dial out through) has no host of its own and no account name.
+    const sources = st.sourcesOf(t.matchIps);
+    if (!t.host && !sources.length) continue;
     const id = `trunk-${t.id}`;
+    const outbound = !!t.host;
     const active = aT && aT.id === t.id;
     out += `
 ;---------------- ${esc(t.name)}${active ? '   [ACTIVE]' : ''} ----------------
@@ -176,7 +181,7 @@ bind = 0.0.0.0:5060
     // saved without a password must not get a half-filled auth section.
     const hasAuth = !!(t.user && t.pass);
 
-    if (t.register) {
+    if (t.register && outbound && t.user) {
       // outbound_auth must not name a section that does not exist: Asterisk
       // refuses the whole registration object, `pjsip show registrations`
       // reports "No objects found", and the UI sits on "—" forever with no
@@ -217,21 +222,29 @@ password = ${esc(t.pass)}
 
 `;
     }
-    out += `[${id}]
+    if (outbound) {
+      out += `[${id}]
 type = aor
 contact = sip:${esc(t.host)}:${t.port || 5060}
 qualify_frequency = 60
 
-[${id}]
+`;
+    }
+    // context = from-trunk: a call arriving FROM the carrier is an inbound
+    // DID call, handed to the app with the dialled number (see
+    // extensions.conf). Calls we originate go straight into Stasis via ARI and
+    // never read this.
+    const fromUser = fromUserFor(t, hasAuth);
+    out += `[${id}]
 type = endpoint
 transport = transport-udp
-context = campaign-out
+context = from-trunk
 disallow = all
 allow = ulaw,alaw
-${hasAuth ? `outbound_auth = ${id}-auth` : '; IP-authenticated - no outbound_auth'}
-aors = ${id}
-from_user = ${esc(fromUserFor(t, hasAuth))}
-from_domain = ${esc(t.host)}
+${hasAuth && outbound ? `outbound_auth = ${id}-auth` : '; no outbound_auth (IP-authenticated or inbound only)'}
+${outbound ? `aors = ${id}` : '; inbound only - nothing to dial'}
+${outbound && fromUser ? `from_user = ${esc(fromUser)}` : ''}
+${outbound ? `from_domain = ${esc(t.host)}` : ''}
 dtmf_mode = auto
 direct_media = no
 rtp_symmetric = yes
@@ -242,7 +255,7 @@ trust_id_outbound = yes
 [${id}]
 type = identify
 endpoint = ${id}
-match = ${Array.from(new Set([esc(t.host)].concat(String(t.matchIps || '').split(/[\s,]+/).filter(Boolean)))).join(',')}
+match = ${Array.from(new Set((outbound ? [esc(t.host)] : []).concat(sources.map(esc)))).join(',')}
 `;
   }
 

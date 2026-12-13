@@ -13,7 +13,9 @@
     <% settings.trunks.forEach(function(t){ var on = t.id === settings.activeTrunkId; %>
       <tr>
         <td><strong><%= t.name %></strong> <% if (on) { %><span class="pill p-ok">active</span><% } %></td>
-        <td class="mono"><%= t.host %>:<%= t.port %></td>
+        <td class="mono"><%= t.host ? t.host + ':' + t.port : 'inbound only' %>
+          <% if (t.matchIps) { %><div class="muted" style="font-size:10px" title="<%= t.matchIps %>">+ inbound from
+            <%= t.matchIps.split(',').length %> source<%= t.matchIps.split(',').length === 1 ? '' : 's' %></div><% } %></td>
         <td class="mono"><%= t.user %></td>
         <td><%= (t.transport||'udp').toUpperCase() %></td>
         <td><%= t.register ? 'Register' : (t.pass ? 'Password' : 'IP auth') %>
@@ -27,11 +29,11 @@
         <td><span class="pill p-gray" data-reg="trunk-<%= t.id %>"
                  data-mode="<%= t.register ? 'register' : 'ip' %>">—</span></td>
         <td style="text-align:right;white-space:nowrap">
-          <button class="btn btn-sm" onclick="editTrunk('<%= t.id %>')">Edit</button>
-          <button class="btn btn-sm" onclick="openTest('<%= t.id %>','<%= t.name %>')">Test call</button>
-          <button class="btn btn-sm" onclick="diagnose('<%= t.id %>','<%= t.name %>')">Diagnose</button>
+          <button class="btn btn-sm" onclick="editTrunk(<%= JSON.stringify(t.id) %>)">Edit</button>
+          <button class="btn btn-sm" onclick="openTest(<%= JSON.stringify(t.id) %>,<%= JSON.stringify(t.name) %>)">Test call</button>
+          <button class="btn btn-sm" onclick="diagnose(<%= JSON.stringify(t.id) %>,<%= JSON.stringify(t.name) %>)">Diagnose</button>
           <% if (t.register) { %>
-            <button class="btn btn-sm" onclick="reReg('<%= t.id %>', this)">Re-register</button>
+            <button class="btn btn-sm" onclick="reReg(<%= JSON.stringify(t.id) %>, this)">Re-register</button>
           <% } %>
           <% if (!on) { %>
             <form class="inline-form" method="post" action="/trunks/<%= t.id %>/activate">
@@ -54,12 +56,30 @@
     <form method="post" action="/trunks/save" id="trunk-form">
       <input type="hidden" name="id" id="t-id">
       <div class="grid-3">
+        <div class="form-group"><label class="form-label">Provider</label>
+          <select class="form-select" name="provider" id="t-provider" onchange="applyPreset(this.value)">
+            <option value="other">Other / generic SIP</option>
+            <option value="twilio">Twilio</option>
+            <option value="telnyx">Telnyx</option>
+            <option value="signalwire">SignalWire</option>
+            <option value="bird">Bird (MessageBird)</option>
+            <option value="vonage">Vonage</option>
+            <option value="sipup">SIPUP</option>
+          </select>
+          <span class="muted" style="font-size:11px" id="t-preset-note">Any SIP provider works. Picking one
+            fills in what it publishes for inbound calls.</span></div>
+      </div>
+      <div class="grid-3">
         <div class="form-group"><label class="form-label">Name</label>
           <input class="form-input" name="name" id="t-name" placeholder="German VoIP" required></div>
         <div class="form-group"><label class="form-label">SIP host</label>
-          <input class="form-input" name="host" id="t-host" placeholder="sip.provider.example" required></div>
+          <input class="form-input" name="host" id="t-host" placeholder="sip.provider.example">
+          <span class="muted" style="font-size:11px">Where calls are <em>sent</em>. Leave blank for an
+            inbound-only number provider.</span></div>
         <div class="form-group"><label class="form-label">Username</label>
-          <input class="form-input" name="user" id="t-user" required></div>
+          <input class="form-input" name="user" id="t-user">
+          <span class="muted" style="font-size:11px">Needed to register or authenticate; blank for
+            IP-authenticated and inbound-only trunks.</span></div>
         <div class="form-group"><label class="form-label">Password</label>
           <input class="form-input" name="pass" id="t-pass" type="password" placeholder="required"></div>
         <div class="form-group"><label class="form-label">Port</label>
@@ -77,10 +97,11 @@
             wants a separate auth ID answers every REGISTER with another <span class="mono">401</span>,
             and Asterisk then stops trying for good.</span></div>
 
-        <div class="form-group"><label class="form-label">Provider IPs <span class="muted">(optional)</span></label>
-          <input class="form-input" name="matchIps" id="t-match" placeholder="198.51.100.20">
-          <span class="muted" style="font-size:11px">Extra source IPs to accept inbound calls from, if they
-            differ from the SIP host.</span></div>
+        <div class="form-group"><label class="form-label">Inbound sources</label>
+          <input class="form-input mono" name="matchIps" id="t-match" placeholder="54.172.60.0/30, sip.signalwire.com">
+          <span class="muted" style="font-size:11px">Where this provider's <strong>incoming</strong> calls come
+            from: IPs, CIDR ranges or hostnames, comma-separated. The SIP host is always included. Calls
+            for your <a href="/inbound">inbound numbers</a> from any other address are refused.</span></div>
       </div>
       <!-- The hidden field is load-bearing: an unticked checkbox submits nothing,
            so without it "off" is indistinguishable from "not sent" and
@@ -135,7 +156,7 @@
 <script>
 var TRUNKS = <%- safeJson(settings.trunks.map(function(t){
   return {id:t.id,name:t.name,host:t.host,user:t.user,port:t.port,transport:t.transport,
-          register:t.register,callerId:t.callerId,matchIps:t.matchIps,fromUser:t.fromUser,numberFormat:t.numberFormat,lineSupport:t.lineSupport!==false,authUser:t.authUser,
+          register:t.register,callerId:t.callerId,matchIps:t.matchIps,fromUser:t.fromUser,numberFormat:t.numberFormat,lineSupport:t.lineSupport!==false,authUser:t.authUser,provider:t.provider,
           hasPass:!!t.pass}; })) %>;
 // "Register" with no password produces a config Asterisk quietly refuses: the
 // registration object never loads, `pjsip show registrations` is empty, and the
@@ -147,6 +168,14 @@ document.addEventListener('DOMContentLoaded', function(){
   f.addEventListener('submit', function(e){
     var cur = TRUNKS.find(function(x){ return x.id === t_id.value; });
     var stored = cur ? cur.hasPass : false;
+    if (!t_host.value.trim() && !t_match.value.trim()) {
+      e.preventDefault();
+      return alert('Give the trunk a SIP host (to place calls), inbound sources (to receive them), or both.');
+    }
+    if (t_register.checked && (!t_host.value.trim() || !t_user.value.trim())) {
+      e.preventDefault();
+      return alert('Registering needs a SIP host and a username.');
+    }
     if (t_register.checked && !t_pass.value.trim() && !stored) {
       e.preventDefault();
       alert('"Register with the provider" needs a password.\n\n'
@@ -158,11 +187,45 @@ document.addEventListener('DOMContentLoaded', function(){
   });
 });
 
+/* What each provider publishes for inbound (origination) signalling. Sources:
+   Twilio  twilio.com/docs/sip-trunking/ip-addresses (regional signalling /30s)
+   Telnyx  sip.telnyx.com (US, EU, AU, CA proxies)
+   SignalWire publishes no IP list -- resolve sip.signalwire.com.
+   Re-check these against the provider's page if calls are refused. */
+var PRESETS = {
+  twilio: { sources: '54.172.60.0/30, 54.244.51.0/30, 54.171.127.192/30, 35.156.191.128/30, 54.65.63.192/30, 54.169.127.128/30, 54.252.254.64/30, 177.71.206.192/30',
+    host: '', register: false, numberFormat: 'e164',
+    note: 'Twilio Elastic SIP Trunking: set the trunk\'s Origination URI to this server (see the Inbound tab). For outbound, put your termination URI (<name>.pstn.twilio.com) as the SIP host. Twilio media comes from 168.86.128.0/18 — allow UDP 10000-60000 from it.' },
+  telnyx: { sources: '192.76.120.10, 64.16.250.10, 185.246.41.140, 185.246.41.141, 103.115.244.145, 103.115.244.146, 192.76.120.31, 64.16.250.13',
+    host: 'sip.telnyx.com', register: false, numberFormat: 'e164',
+    note: 'Telnyx: use an IP or FQDN connection pointed at this server, with the destination number in +E.164. These are the US, EU, AU and CA proxies from sip.telnyx.com.' },
+  signalwire: { sources: 'sip.signalwire.com', host: '', register: false, numberFormat: 'e164',
+    note: 'SignalWire publishes no fixed IPs; the hostname is resolved by Asterisk and refreshed every six hours.' },
+  bird: { sources: '', host: '', register: false, numberFormat: 'e164',
+    note: 'Bird does not accept SIP registration. Paste the signalling IPs from Bird\'s “IP whitelist for voice calls” page into Inbound sources.' },
+  vonage: { sources: '', host: '', register: false, numberFormat: 'e164',
+    note: 'Paste the SIP trunking IPs from Vonage\'s firewall article (their 216.147.x.x signalling addresses) into Inbound sources.' },
+  sipup: { sources: '', host: 'sip.sipup.org', register: true, numberFormat: 'plain',
+    note: 'Registration-based: tick Register. Inbound calls come back over the registration, so no extra sources are needed.' },
+  other: { note: 'Any SIP provider works. Picking one fills in what it publishes for inbound calls.' }
+};
+function applyPreset(name){
+  var p = PRESETS[name] || PRESETS.other;
+  document.getElementById('t-preset-note').textContent = p.note;
+  if (name === 'other') return;
+  if (p.sources && (!t_match.value.trim() || confirm('Replace the inbound sources with ' + name + '\'s published list?')))
+    t_match.value = p.sources;
+  if (p.host && !t_host.value.trim()) t_host.value = p.host;
+  if (!t_id.value) { t_register.checked = !!p.register; t_numfmt.value = p.numberFormat || 'e164'; }
+}
+
 function editTrunk(id){
   var t = TRUNKS.find(function(x){return x.id===id;}); if(!t) return;
   t_id.value=t.id; t_name.value=t.name||''; t_host.value=t.host||''; t_user.value=t.user||'';
   t_port.value=t.port||5060; t_transport.value=t.transport||'udp'; t_cid.value=t.callerId||'';
   t_register.checked=!!t.register; t_match.value=t.matchIps||'';
+  document.getElementById('t-provider').value=t.provider||'other';
+  document.getElementById('t-preset-note').textContent=(PRESETS[t.provider]||PRESETS.other).note;
   t_from.value=t.fromUser||'auto';
   t_numfmt.value=t.numberFormat||'e164';
   t_line.checked=t.lineSupport!==false;

@@ -208,10 +208,13 @@ function recordOutcome(c, rt, phone, job) {
   const transferred = path.includes('transfer') && job.ok;
   const optedOut = path.includes('optout');
   const machine = path.includes('machine');
+  const voicemailLeft = path.includes('voicemail') && !!job.voicemailSeconds;
   const removed = path.includes('remove');
 
   let status = 'called';
-  if (transferred) status = 'done';
+  // A voicemail is a request to be called back -- from the voicemail list,
+  // by a person -- so the dialler must not ring them again itself.
+  if (transferred || voicemailLeft) status = 'done';
   else if (optedOut) status = 'dnc';
   else if (removed) status = 'removed';
 
@@ -234,6 +237,7 @@ function recordOutcome(c, rt, phone, job) {
   const connected = !!(job.answeredAt || job.heardAudio || (job.digits && job.digits.length));
   if (job.heardAudio) st.heardPrompt = (st.heardPrompt || 0) + 1;
 
+  if (voicemailLeft) st.voicemails = (st.voicemails || 0) + 1;
   if (transferred) st.confirmed = (st.confirmed || 0) + 1;
   else if (machine) st.machines = (st.machines || 0) + 1;
   else if (optedOut) st.optedOut = (st.optedOut || 0) + 1;
@@ -256,6 +260,7 @@ function recordOutcome(c, rt, phone, job) {
     : machine ? 'machine'
     : optedOut ? 'opted-out'
     : removed ? 'removed'
+    : voicemailLeft ? 'voicemail'
     : path.includes('noagent') || path.includes('busy') ? 'no-agent'
     : !job.answeredAt ? (job.hangupCause ? 'failed' : 'no-answer')
     : connected ? 'no-keypress'
@@ -284,6 +289,7 @@ function recordOutcome(c, rt, phone, job) {
     result: job.result || '',
     path: job.path || [],
     jobId: job.id,
+    recording: job.recording || '',
   });
 }
 
@@ -402,6 +408,8 @@ function dialNow(c, rt, lead, cfg) {
       agentRingSeconds: c.ivr.agentRingSeconds,
       detectMachines: !!c.ivr.detectMachines,
       maxCallSeconds: c.ivr.maxCallSeconds,
+      record: !!c.ivr.record,
+      vmMeta: { source: 'campaign', sourceId: c.id, sourceName: c.name },
       sound: cfg.flow.greetingAudio,
       meta: { campaignId: c.id, phone: lead.phone },
       onFinish: (finished) => {

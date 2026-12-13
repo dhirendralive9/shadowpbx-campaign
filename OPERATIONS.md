@@ -448,6 +448,81 @@ before, so it cannot lock you out of your own server.
 Widget and solver versions are pinned together in package.json: the widget has
 the solver version built in, so upgrade them as a pair.
 
+## Inbound numbers (DIDs)
+
+Real phone numbers from **any** provider can be answered by the same IVR flows
+campaigns use, or forwarded straight to a PBX. Nothing here is tied to one
+carrier.
+
+**1. Point the number at this server.** In the provider's portal send the
+number to `sip:<number>@<public IP>:5060` (the Inbound tab shows the exact
+address). Twilio: the Elastic SIP Trunk's *Origination URI*. Telnyx: an IP or
+FQDN connection, destination number in +E.164. SignalWire: forward the number
+to that SIP address.
+
+**2. Tell Asterisk the provider is allowed in.** Trunks tab → add or edit the
+provider's trunk → **Inbound sources**. Picking the provider fills in what it
+publishes:
+
+| Provider   | Inbound sources                                                       |
+|------------|-----------------------------------------------------------------------|
+| Twilio     | its 8 regional signalling /30s (twilio.com/docs/sip-trunking/ip-addresses); media from 168.86.128.0/18 |
+| Telnyx     | US/EU/AU/CA proxy IPs from sip.telnyx.com                             |
+| SignalWire | `sip.signalwire.com` — no fixed IPs; the hostname is re-resolved every 6 h |
+| Bird, Vonage, others | paste the signalling IPs from the provider's docs           |
+| Registration-based (SIPUP) | nothing extra: calls come back over the registration |
+
+A trunk can be inbound-only: leave SIP host and username blank and fill in
+just the sources. Calls from anywhere else are refused before they reach a rule.
+
+**Firewall:** UDP 5060 and the RTP range (`rtp.conf`, 10000–20000 by default)
+must be open from the provider.
+
+**3. Add the number** on the Inbound tab:
+
+- **Play an IVR flow**: any flow. Keys go to their own department/server; keys
+  with none go to the rule's default server.
+- **Forward straight to a PBX**: rings the server (ringback tone, or hold audio
+  if picked), then optionally a **backup server**, then optionally **voicemail**.
+- **Any number on this trunk**: a catch-all for a provider whose numbers should
+  all go to the same place.
+- **Open hours** (optional): outside them, a closed message and optionally voicemail.
+- **Simultaneous calls** (optional): extra callers get a busy signal.
+- **Record calls** (optional, off by default).
+
+The number is matched however the carrier formats it (`+18001001001`,
+`18001001001`, `8001001001`), from the request URI or the To header —
+registration-style deliveries put the account name in the first and the DID in
+the second.
+
+**Diagnosing:** "Recent inbound calls" on the Inbound tab, filter *Refused — no
+rule*, shows calls that reached the server but matched nothing, with exactly
+what the carrier sent. If a call never appears there at all, PJSIP did not match
+the provider: check the inbound sources, and `asterisk -rx "pjsip show identifies"`.
+
+## Backup server and voicemail on a transfer
+
+On an IVR key that transfers, **If no agent**: pick a backup server to ring next
+(same wait), and/or *then voicemail*. The voicemail prompt and length limit are in
+section 5 of the flow. Works for campaign calls and inbound calls alike.
+
+Voicemail appears on the **Voicemail** tab (who, for which number or campaign,
+which key, length) with a player; unheard messages are bold. A campaign lead who
+leaves a voicemail is marked done and not redialled: call them back from the list.
+
+Files: `/var/spool/asterisk/recording/campaign-vm/<id>.wav`.
+
+## Call recording
+
+Off by default. Switch it on per campaign (campaign edit page) or per inbound
+number. Both sides of the call are recorded from answer to hang-up with
+MixMonitor, and each recording is linked from the call report / inbound call list.
+
+Files: `/var/spool/asterisk/monitor/campaign/<YYYY-MM-DD>/<call>.wav` (override
+with `RECORDINGS_DIR`). Nothing deletes them automatically. Check disk use, and
+what the law where you call requires: many places need callers told they are
+being recorded.
+
 ## Updating a running server
 
 ```

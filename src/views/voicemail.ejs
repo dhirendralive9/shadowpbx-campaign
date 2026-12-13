@@ -1,0 +1,33 @@
+<%- include('head', { title: 'Voicemail', active: 'voicemail' }) %>
+<%- include('flash') %>
+<div class="section">
+  <div class="sec-head"><div class="sec-title">Voicemail</div>
+    <span class="muted" style="font-size:11px">Messages left when no agent answered — from inbound numbers and campaign transfers</span></div>
+  <div class="card">
+    <% if (!messages.length) { %>
+      <div class="empty">No voicemail. Turn it on per key in an <a href="/ivr">IVR flow</a>, or on an
+        <a href="/inbound">inbound number</a> that forwards.</div>
+    <% } else { %>
+    <table class="tbl"><thead><tr>
+      <th>When</th><th>From</th><th>For</th><th>Length</th><th>Message</th><th></th>
+    </tr></thead><tbody>
+    <% messages.forEach(function(v){ %>
+      <tr style="<%= v.heard ? '' : 'font-weight:600' %>">
+        <td class="mono" style="font-size:11px"><%= new Date(v.at).toLocaleString('en-GB') %>
+          <% if (!v.heard) { %><span class="pill p-warn">new</span><% } %></td>
+        <td class="mono"><%= v.caller || 'unknown' %></td>
+        <td><%= v.sourceName %><div class="muted" style="font-size:10px">
+          <%= v.source === 'campaign' ? 'campaign' : 'inbound' %><%= v.did ? ' · ' + v.did : '' %><%= v.key ? ' · key ' + v.key : '' %></div></td>
+        <td class="mono"><%= v.seconds %>s</td>
+        <td><audio controls preload="none" src="/voicemail/<%= v.id %>/audio" style="height:30px"></audio></td>
+        <td style="text-align:right">
+          <form class="inline-form" method="post" action="/voicemail/<%= v.id %>/delete"
+                onsubmit="return confirm('Delete this voicemail?')">
+            <button class="btn btn-sm btn-danger" type="submit">Delete</button></form></td>
+      </tr>
+    <% }) %>
+    </tbody></table>
+    <% } %>
+  </div>
+</div>
+<%- include('foot') %>

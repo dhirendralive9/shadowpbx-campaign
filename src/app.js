@@ -22,6 +22,8 @@ const ivr = require('./services/ivr');
 const dialer = require('./services/dialer');
 const calls = require('./services/calls');
 const agents = require('./services/agents');
+const inbound = require('./services/inbound');
+const voicemail = require('./services/voicemail');
 
 // swagger-client (inside ari-client) throws from a callback when ARI cannot be
 // read, which no promise can catch. Losing the whole UI -- and every login
@@ -253,9 +255,10 @@ app.get('/audio', auth, async (req, res) =>
     // A sound referenced anywhere in any IVR flow is in use; the old check
     // only knew about one default greeting.
     inUse: new Set(ivr.list().flatMap((f) => [
-      f.greetingAudio, f.invalidAudio, f.noInputAudio, f.exitAudio,
+      f.greetingAudio, f.invalidAudio, f.noInputAudio, f.exitAudio, f.voicemailAudio,
       ...f.keys.flatMap((k) => [k.audio, k.holdAudio]),
-    ]).filter(Boolean)),
+    ]).concat(inbound.list().flatMap((r) => [r.holdAudio, r.voicemailAudio, r.closedAudio]))
+      .filter(Boolean)),
   })));
 
 app.get('/ivr', auth, (req, res) =>
@@ -622,6 +625,88 @@ app.get('/audio/:file/play', auth, (req, res) => {
   res.type('audio/wav').sendFile(p);
 });
 
+// ------------------------------------------------------------ inbound
+/**
+ * The address a provider should send this server's numbers to.
+ *
+ * SIP needs the real public IP, not the web UI's hostname (which may sit
+ * behind Cloudflare and never carry a SIP packet). PUBLIC_IP wins when set;
+ * otherwise the first public IPv4 on the box, which on a VPS is the one.
+ */
+function publicIp() {
+  if (process.env.PUBLIC_IP) return process.env.PUBLIC_IP;
+  const priv = /^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/;
+  for (const list of Object.values(os.networkInterfaces())) {
+    for (const a of list || []) {
+      if (a.family === 'IPv4' && !a.internal && !priv.test(a.address)) return a.address;
+    }
+  }
+  return '';
+}
+
+app.get('/inbound', auth, (req, res) => {
+  const rules = inbound.list();
+  const filter = rules.some((r) => r.id === req.query.rule) || req.query.rule === 'unmatched'
+    ? req.query.rule : '';
+  res.render('inbound', base(req, {
+    active: 'inbound',
+    rules, flows: ivr.list(), files: audio.list(),
+    editing: req.query.edit ? inbound.get(req.query.edit) : null,
+    recent: filter ? calls.recent(inbound.logId(filter === 'unmatched' ? null : filter), 100)
+      : inbound.recentCalls(100),
+    filter, live: inbound.liveCounts(),
+    sipIp: publicIp(), unheard: voicemail.unheard(),
+    open: Object.fromEntries(rules.map((r) => [r.id, inbound.isOpen(r)])),
+  }));
+});
+app.post('/inbound/save', auth, (req, res) => {
+  const r = inbound.save(req.body);
+  if (!r.ok && req.body.id) {
+    return res.redirect(`/inbound?edit=${encodeURIComponent(req.body.id)}&err=${encodeURIComponent(r.error)}`);
+  }
+  res.redirect(back('/inbound', r));
+});
+app.post('/inbound/:id/enable', auth, (req, res) =>
+  res.redirect(back('/inbound', inbound.setEnabled(req.params.id, true))));
+app.post('/inbound/:id/disable', auth, (req, res) =>
+  res.redirect(back('/inbound', inbound.setEnabled(req.params.id, false))));
+app.post('/inbound/:id/delete', auth, (req, res) =>
+  res.redirect(back('/inbound', inbound.remove(req.params.id))));
+app.get('/inbound/:id/calls.csv', auth, (req, res) => {
+  const id = req.params.id === 'unmatched' ? null : req.params.id;
+  if (id && !inbound.get(id)) return res.status(404).send('not found');
+  const rows = calls.read(inbound.logId(id), {});
+  res.type('text/csv').attachment(`inbound-${req.params.id}.csv`).send(calls.toCsv(rows));
+});
+
+// ---------------------------------------------------------- voicemail
+app.get('/voicemail', auth, (req, res) =>
+  res.render('voicemail', base(req, { active: 'voicemail', messages: voicemail.list() })));
+app.get('/voicemail/:id/audio', auth, (req, res) => {
+  let p;
+  try { p = voicemail.audioPath(req.params.id); } catch (e) { return res.status(404).send('not found'); }
+  if (!fs.existsSync(p)) return res.status(404).send('The recording file is missing.');
+  voicemail.markHeard(req.params.id);
+  res.type('audio/wav').sendFile(p);
+});
+app.post('/voicemail/:id/delete', auth, (req, res) =>
+  res.redirect(back('/voicemail', voicemail.remove(req.params.id)
+    ? { ok: true, message: 'Voicemail deleted.' } : { ok: false, error: 'No such voicemail.' })));
+
+// --------------------------------------------------------- recordings
+/** Call recordings. Day and id are matched exactly: these name a file. */
+app.get('/recordings/:day/:id', auth, (req, res) => {
+  const { day, id } = req.params;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !/^[a-f0-9]{6,32}$/.test(id)) {
+    return res.status(404).send('not found');
+  }
+  const p = path.join(testcall.REC_DIR, day, `${id}.wav`);
+  if (!fs.existsSync(p)) return res.status(404).send('The recording file is missing (deleted, or the call was not recorded).');
+  res.type('audio/wav');
+  if (req.query.download) res.attachment(`call-${day}-${id}.wav`);
+  res.sendFile(p);
+});
+
 // ---------------------------------------------------------------- ivr
 app.post('/ivr/save', auth, (req, res) => {
   const all = ivr.save(req.body);
@@ -880,6 +965,30 @@ agents.sync(store.load());
 // Nothing resumes by itself after a restart: a dialler that starts calling on
 // its own after a deploy is a dialler nobody trusts.
 dialer.haltAll();
+
+/**
+ * Rewrite pjsip.conf from settings at boot, and again every six hours while
+ * any trunk names its inbound sources by hostname.
+ *
+ * At boot: the generated config is the source of truth, so a deploy that
+ * changes the generator (the from-trunk context for inbound calls, say) takes
+ * effect without someone having to open and re-save a trunk.
+ *
+ * Periodically: Asterisk resolves a hostname in an identify match only when
+ * the config loads. Carriers that publish a hostname instead of IPs
+ * (SignalWire) change the addresses behind it, and a stale list silently
+ * rejects their calls.
+ */
+setTimeout(() => {
+  asterisk.applySettings(store.load())
+    .then((r) => console.log(`pjsip.conf: ${r.ok ? 'rewritten from settings' : r.message}`))
+    .catch(() => {});
+}, 5000).unref();
+setInterval(() => {
+  const s = store.load();
+  const named = (s.trunks || []).some((t) => store.sourcesOf(t.matchIps).some((x) => /[a-z]/i.test(x) && !x.includes(':')));
+  if (named) asterisk.applySettings(s).catch(() => {});
+}, 6 * 60 * 60 * 1000).unref();
 
 // HOST=127.0.0.1 keeps the UI off the public interface entirely, for when it
 // sits behind a TLS proxy or is reached over a VPN or SSH tunnel.

@@ -1,0 +1,333 @@
+'use strict';
+/**
+ * Inbound numbers (DIDs): what happens when someone calls one of our numbers.
+ *
+ * Carrier-independent by construction. A number can come from any provider
+ * (Twilio, Telnyx, SignalWire, Bird, Vonage...): the provider points the
+ * number at this server, PJSIP recognises the provider by its trunk's inbound
+ * sources, and the dialplan hands the call here with every place a carrier
+ * might have put the dialled number. A rule then decides:
+ *
+ *   ivr      -- run an IVR flow, exactly as on a campaign call
+ *   forward  -- ring a PBX straight away (ringback or hold audio while it
+ *               rings), with an optional backup server and voicemail
+ *
+ * plus optional open hours, a simultaneous-call limit and call recording.
+ */
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const DIR = process.env.CAMPAIGNS_DIR || path.join(__dirname, '../../data');
+const FILE = path.join(DIR, 'inbound.json');
+const newId = () => crypto.randomBytes(6).toString('hex');
+
+const DAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+const SOUND = /^campaign\/[A-Za-z0-9 _-]{1,64}$/;
+const sound = (v) => (SOUND.test(String(v || '').trim()) ? String(v).trim() : '');
+const digits = (v) => String(v || '').replace(/[^\d]/g, '');
+const clamp = (v, lo, hi, d) => {
+  const n = parseInt(v, 10);
+  return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d;
+};
+const truthy = (v) => {
+  const x = Array.isArray(v) ? v[v.length - 1] : v;
+  return x === true || ['true', 'on', '1', 'yes'].includes(String(x));
+};
+
+function readAll() {
+  try { return JSON.parse(fs.readFileSync(FILE, 'utf8')); } catch (e) { return []; }
+}
+function writeAll(list) {
+  fs.mkdirSync(DIR, { recursive: true });
+  const tmp = `${FILE}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(list, null, 2));
+  fs.renameSync(tmp, FILE);
+  return list;
+}
+
+const list = () => readAll();
+const get = (id) => readAll().find((r) => r.id === id) || null;
+
+/** The call-log id for a rule (and for calls that matched nothing). */
+const logId = (ruleId) => `inbound-${ruleId || 'unmatched'}`;
+
+function save(data) {
+  const all = readAll();
+  const number = digits(data.number);
+  const anyNumber = truthy(data.anyNumber);
+  if (!number && !anyNumber) {
+    return { ok: false, error: 'Enter the number (DID), or tick "any number on this trunk".' };
+  }
+  if (number && number.length < 3) return { ok: false, error: 'That number is too short.' };
+  const action = data.action === 'forward' ? 'forward' : 'ivr';
+  if (action === 'ivr' && !data.flowId) return { ok: false, error: 'Pick the IVR flow callers should hear.' };
+  if (action === 'forward' && !data.serverId) return { ok: false, error: 'Pick the server to forward to.' };
+
+  const days = (Array.isArray(data.days) ? data.days : data.days ? [data.days] : [])
+    .filter((d) => DAYS.includes(d));
+  const hhmm = (v, d) => (/^\d{2}:\d{2}$/.test(String(v || '')) ? v : d);
+
+  const clean = {
+    name: String(data.name || '').trim().slice(0, 60) || (number || 'Any number'),
+    number: anyNumber ? '' : number,
+    // Which trunk this number arrives on. Blank = any trunk. Needed for
+    // "any number" rules, so one provider's catch-all cannot swallow another's.
+    trunkId: String(data.trunkId || '').trim(),
+    enabled: data.enabled === undefined ? true : truthy(data.enabled),
+    action,
+    flowId: action === 'ivr' ? String(data.flowId || '') : '',
+    // The default server: where a flow key with no department of its own
+    // goes, and where "forward" rings.
+    serverId: String(data.serverId || ''),
+    holdAudio: sound(data.holdAudio),
+    ringSeconds: clamp(data.ringSeconds, 10, 300, 30),
+    backupServerId: String(data.backupServerId || ''),
+    voicemail: truthy(data.voicemail),
+    voicemailAudio: sound(data.voicemailAudio),
+    voicemailMaxSeconds: clamp(data.voicemailMaxSeconds, 15, 600, 120),
+    record: truthy(data.record),
+    maxConcurrent: clamp(data.maxConcurrent, 0, 1000, 0),     // 0 = no limit
+    hours: {
+      enabled: truthy(data.hoursEnabled),
+      timezone: String(data.timezone || 'UTC').trim(),
+      days: days.length ? days : ['mon', 'tue', 'wed', 'thu', 'fri'],
+      open: hhmm(data.open, '09:00'),
+      close: hhmm(data.close, '17:00'),
+    },
+    closedAudio: sound(data.closedAudio),
+    closedVoicemail: truthy(data.closedVoicemail),
+  };
+  try { new Intl.DateTimeFormat('en-GB', { timeZone: clean.hours.timezone }); }
+  catch (e) { return { ok: false, error: `Unknown time zone "${clean.hours.timezone}" — use a name like Europe/Berlin.` }; }
+
+  // Two rules for the same number on the same trunk can never both win.
+  const clash = all.find((r) => r.id !== data.id && r.number === clean.number
+    && (r.trunkId || '') === clean.trunkId);
+  if (clash) {
+    return { ok: false, error: clean.number
+      ? `${clean.number} already has a rule ("${clash.name}").`
+      : `That trunk already has an "any number" rule ("${clash.name}").` };
+  }
+
+  const existing = data.id ? all.find((r) => r.id === data.id) : null;
+  if (existing) Object.assign(existing, clean, { updatedAt: new Date().toISOString() });
+  else all.push({ id: newId(), ...clean, createdAt: new Date().toISOString() });
+  writeAll(all);
+  return { ok: true, message: `Saved ${clean.name}.` };
+}
+
+function remove(id) {
+  const all = readAll();
+  if (!all.some((r) => r.id === id)) return { ok: false, error: 'No such rule' };
+  writeAll(all.filter((r) => r.id !== id));
+  return { ok: true, message: 'Rule deleted.' };
+}
+
+function setEnabled(id, on) {
+  const all = readAll();
+  const r = all.find((x) => x.id === id);
+  if (!r) return { ok: false, error: 'No such rule' };
+  r.enabled = !!on;
+  writeAll(all);
+  return { ok: true, message: `${r.name} ${on ? 'enabled' : 'disabled'}.` };
+}
+
+/**
+ * Which rule a call belongs to.
+ *
+ * Every candidate number is tried against every rule. Exact digits win; then
+ * a suffix match of at least 7 digits, so "+1 800 100 1001", "18001001001"
+ * and "8001001001" all find the same rule however the carrier formatted it;
+ * then the trunk's "any number" rule. A rule pinned to a trunk only matches
+ * calls from that trunk.
+ */
+function match(candidates, trunkId, rules = readAll()) {
+  const nums = candidates.map(digits).filter(Boolean);
+  const onTrunk = (r) => !r.trunkId || r.trunkId === trunkId;
+  let best = null, bestScore = 0;
+  for (const r of rules) {
+    if (!r.number || !onTrunk(r)) continue;
+    for (const n of nums) {
+      let score = 0;
+      if (n === r.number) score = 1000 + n.length;
+      else {
+        const [a, b] = n.length > r.number.length ? [n, r.number] : [r.number, n];
+        if (b.length >= 7 && a.endsWith(b)) score = b.length;
+      }
+      // A rule pinned to this exact trunk beats one that accepts any trunk.
+      if (score && r.trunkId) score += 0.5;
+      if (score > bestScore) { best = r; bestScore = score; }
+    }
+  }
+  if (best) return best;
+  return rules.find((r) => !r.number && r.trunkId && r.trunkId === trunkId)
+    || rules.find((r) => !r.number && !r.trunkId) || null;
+}
+
+/** Is it inside the rule's open hours right now, in the rule's own time zone? */
+function isOpen(rule, now = new Date()) {
+  const h = rule.hours || {};
+  if (!h.enabled) return true;
+  let parts;
+  try {
+    parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: h.timezone || 'UTC', weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: false,
+    }).formatToParts(now);
+  } catch (e) { return true; }                    // a bad zone must not close the line
+  const get = (t) => (parts.find((p) => p.type === t) || {}).value || '';
+  const day = get('weekday').toLowerCase().slice(0, 3);
+  const mins = (parseInt(get('hour'), 10) % 24) * 60 + parseInt(get('minute'), 10);
+  const toMin = (s) => { const [a, b] = String(s).split(':').map(Number); return a * 60 + b; };
+  const open = toMin(h.open || '00:00'), close = toMin(h.close || '23:59');
+  if (!(h.days || []).includes(day)) return false;
+  // A window past midnight (22:00-06:00) is open on either side of it.
+  return open <= close ? (mins >= open && mins < close) : (mins >= open || mins < close);
+}
+
+// ------------------------------------------------------------- live calls
+const active = new Map();                         // ruleId -> Set(channelId)
+const activeCount = (ruleId) => (active.get(ruleId) || new Set()).size;
+const liveCounts = () => Object.fromEntries([...active].map(([k, v]) => [k, v.size]));
+
+function serverInfo(s, id) {
+  const sv = (s.servers || []).find((x) => x.id === id);
+  return sv && sv.routeNumber
+    ? { endpoint: `PJSIP/server-${sv.id}`, routeNumber: sv.routeNumber, name: sv.name || '' }
+    : null;
+}
+
+/**
+ * A call has arrived in Stasis: [inbound, exten, toUser, endpoint].
+ * Unanswered at this point, so a refusal is a proper SIP rejection, not a
+ * call that answers and then hangs up.
+ */
+async function handle(event, channel, client) {
+  const testcall = require('./testcall');
+  const calls = require('./calls');
+  const store = require('./settings');
+  const ivr = require('./ivr');
+
+  const args = event.args || [];
+  const exten = args[1] || '';
+  const toUser = args[2] || '';
+  const endpoint = args[3] || '';
+  const trunkId = endpoint.startsWith('trunk-') ? endpoint.slice(6) : '';
+  const caller = digits((channel.caller && channel.caller.number) || '');
+  const s = store.load();
+  const trunk = (s.trunks || []).find((t) => t.id === trunkId);
+  // The dialled number as people will recognise it: whichever candidate has
+  // digits, preferring the To header for registration-style deliveries where
+  // the request URI carries the account name.
+  const did = digits(exten).length >= 3 ? digits(exten) : digits(toUser);
+  const startedAt = new Date();
+
+  const logRefusal = (ruleOrNull, outcome, result) => calls.record({
+    startedAt: startedAt.toISOString(), endedAt: new Date().toISOString(),
+    campaignId: logId(ruleOrNull && ruleOrNull.id),
+    campaignName: ruleOrNull ? ruleOrNull.name : 'Unmatched inbound',
+    phone: caller, did, direction: 'inbound', outcome, connected: false,
+    trunk: trunk ? trunk.name : endpoint, result,
+  });
+
+  const rule = match([exten, toUser], trunkId);
+  if (!rule || !rule.enabled) {
+    console.log(`[inbound] ${caller || '?'} -> ${did || exten || '?'} on ${endpoint}: `
+      + `${rule ? 'rule disabled' : 'no rule'} — rejected`);
+    logRefusal(rule, 'unmatched', rule ? `Rule "${rule.name}" is disabled.`
+      : `No inbound rule for ${did || exten || 'this number'} (request URI "${exten}", To "${toUser}").`);
+    try { await channel.hangup({ reason: 'unallocated' }); } catch (e) {}
+    return;
+  }
+
+  if (rule.maxConcurrent && activeCount(rule.id) >= rule.maxConcurrent) {
+    logRefusal(rule, 'busy-limit', `All ${rule.maxConcurrent} line(s) on this number were in use.`);
+    try { await channel.hangup({ reason: 'busy' }); } catch (e) {}
+    return;
+  }
+
+  const flow = rule.action === 'ivr' ? ivr.get(rule.flowId) : null;
+  if (rule.action === 'ivr' && !flow) {
+    logRefusal(rule, 'failed', 'The IVR flow this rule uses has been deleted.');
+    try { await channel.hangup({ reason: 'congestion' }); } catch (e) {}
+    return;
+  }
+
+  // Count the line for the whole call, conversation included: the job itself
+  // finishes the moment the agent is bridged.
+  if (!active.has(rule.id)) active.set(rule.id, new Set());
+  active.get(rule.id).add(channel.id);
+  channel.once('ChannelDestroyed', () => {
+    const set = active.get(rule.id);
+    if (set) set.delete(channel.id);
+  });
+
+  const servers = {};
+  for (const sv of s.servers || []) {
+    const info = serverInfo(s, sv.id);
+    if (info) servers[sv.id] = info;
+  }
+  const home = serverInfo(s, rule.serverId) || {};
+  const open = isOpen(rule);
+
+  const job = testcall.adoptInbound({
+    number: caller,
+    did,
+    label: rule.name,
+    flow,
+    record: rule.record,
+    serverEndpoint: home.endpoint || '',
+    routeNumber: home.routeNumber || '',
+    serverName: home.name || '',
+    servers,
+    agentRingSeconds: rule.ringSeconds,
+    sound: flow ? flow.greetingAudio : '',
+    vmMeta: { source: 'inbound', sourceId: rule.id, sourceName: rule.name, did },
+    closed: open ? null : { audio: rule.closedAudio, voicemail: rule.closedVoicemail },
+    forwardKey: rule.action === 'forward' ? {
+      key: '', action: 'transfer', serverId: rule.serverId,
+      holdAudio: rule.holdAudio, holdSeconds: rule.ringSeconds,
+      backupServerId: rule.backupServerId, voicemail: rule.voicemail,
+      voicemailAudio: rule.voicemailAudio, voicemailMaxSeconds: rule.voicemailMaxSeconds,
+    } : null,
+    onFinish: (j) => {
+      const p = (j.path || []).join(' > ');
+      const outcome = j.ok && j.state === 'done' && /transfer/.test(p) && !/voicemail/.test(p)
+        ? 'transferred'
+        : /voicemail/.test(p) ? (j.voicemailSeconds ? 'voicemail' : 'caller-hangup')
+        : /closed/.test(p) ? 'closed'
+        : j.callerHungUp ? 'caller-hangup'
+        : /noagent|no answer/.test(p) ? 'no-agent'
+        : /optout/.test(p) ? 'opted-out'
+        : (j.digits && j.digits.length) ? 'menu-ended'
+        : 'no-keypress';
+      const end = j.finishedAt || Date.now();
+      calls.record({
+        startedAt: new Date(j.startedAt).toISOString(), endedAt: new Date(end).toISOString(),
+        campaignId: logId(rule.id), campaignName: rule.name,
+        phone: caller, did, direction: 'inbound', outcome,
+        connected: true, heardAudio: !!j.heardAudio, transferred: outcome === 'transferred',
+        digits: j.digits || [], talkSeconds: (end - j.startedAt) / 1000,
+        totalSeconds: (end - j.startedAt) / 1000,
+        trunk: trunk ? trunk.name : endpoint, server: j.transferredTo || '',
+        result: j.result || '', path: j.path || [], jobId: j.id, recording: j.recording || '',
+      });
+    },
+  }, channel, client);
+  console.log(`[inbound] ${caller || '?'} -> ${did} matched "${rule.name}" (job ${job.id})`);
+  return job;
+}
+
+/** Recent inbound calls across every rule (and unmatched), newest first. */
+function recentCalls(n = 100) {
+  const calls = require('./calls');
+  const ids = readAll().map((r) => logId(r.id)).concat([logId(null)]);
+  return ids.flatMap((id) => calls.recent(id, n))
+    .sort((a, b) => String(b.at).localeCompare(String(a.at)))
+    .slice(0, n);
+}
+
+module.exports = {
+  list, get, save, remove, setEnabled, match, isOpen, handle, recentCalls,
+  liveCounts, logId, DAYS,
+};

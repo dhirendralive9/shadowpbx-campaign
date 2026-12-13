@@ -539,7 +539,7 @@ Action **Fastlane** on an inbound route lists servers, one row each:
 | Server | the PBX (its route number is dialled) | — |
 | CC | calls ringing or talking on it at once, from this route | 0 = unlimited |
 | Priority | lower goes first; equal priorities share the calls | 1 |
-| Ring (s) | how long to ring it before moving on | 0 = until answered (5 min max) |
+| Ring (s) | how long to ring it before moving on | 40 |
 | Daily cap | answered calls per day | 0 = unlimited |
 | Monthly cap | answered calls per calendar month | 0 = unlimited |
 | Forwarding | On/Off without deleting the row | On |
@@ -548,7 +548,10 @@ Each call goes to the eligible server with the lowest priority number. Among
 equals, the least loaded wins (live calls relative to CC), then the one that
 has answered fewest today. A server that is off, full, capped, or does not
 answer within its ring time is skipped for the next one. If none is available
-or none answers: voicemail if ticked, otherwise the call ends. The reason
+or none answers, the caller goes to voicemail (on by default for Fastlane;
+untick it to end the call instead). With no voicemail prompt picked, callers
+hear Asterisk's standard "Please leave your message after the tone", then the
+beep. The reason
 (which server was full or capped) is in the call record.
 
 Caps count answered calls and rebuild from the call records after a restart.

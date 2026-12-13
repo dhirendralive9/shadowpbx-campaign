@@ -755,9 +755,28 @@ async function doTransfer(job, channel, client, key) {
  * this process. A caller who hangs up during the prompt leaves nothing; a
  * recording under a second is that same hang-up and is not kept.
  */
+/**
+ * The standard voicemail greeting when none was picked: Asterisk's own
+ * "Please leave your message after the tone. When done, hang up or press the
+ * pound key." -- if its core sounds are installed. Otherwise the beep alone.
+ */
+let stdPrompt;
+function standardVmPrompt() {
+  if (stdPrompt !== undefined) return stdPrompt;
+  const fs = require('fs');
+  const dir = process.env.ASTERISK_SOUNDS || '/var/lib/asterisk/sounds';
+  stdPrompt = '';
+  for (const sub of ['en', '']) {
+    try {
+      if (fs.readdirSync(`${dir}/${sub}`).some((f) => /^vm-intro\./.test(f))) { stdPrompt = 'vm-intro'; break; }
+    } catch (e) { /* next */ }
+  }
+  return stdPrompt;
+}
+
 async function runVoicemail(job, channel, client, key) {
   const f = job.flow || {};
-  const prompt = (key && key.voicemailAudio) || f.voicemailAudio;
+  const prompt = (key && key.voicemailAudio) || f.voicemailAudio || standardVmPrompt();
   const maxS = (key && key.voicemailMaxSeconds) || f.voicemailMaxSeconds || 120;
   job.path.push('voicemail');
   log(job, 'No agent — taking a voicemail', 'voicemail');

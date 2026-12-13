@@ -77,7 +77,7 @@ function parseFastlane(data) {
       serverId,
       cc: Math.min(n(cc[i]), 10000),
       priority: Math.max(1, Math.min(n(pri[i], 1) || 1, 99)),
-      ringSeconds: Math.min(n(ring[i]), 600),
+      ringSeconds: Math.min(n(ring[i], 40) || 40, 600),
       dailyCap: n(day[i]),
       monthlyCap: n(mon[i]),
       enabled: !['no', 'false', 'off', '0'].includes(String(on[i] == null ? 'yes' : on[i])),
@@ -140,7 +140,8 @@ function save(data) {
     holdAudio: sound(data.holdAudio),
     ringSeconds: clamp(data.ringSeconds, 10, 300, 30),
     backupServerId: String(data.backupServerId || ''),
-    voicemail: truthy(data.voicemail),
+    // Fastlane falls back to voicemail unless it is switched off on purpose.
+    voicemail: data.voicemail === undefined ? action === 'fastlane' : truthy(data.voicemail),
     voicemailAudio: sound(data.voicemailAudio),
     voicemailMaxSeconds: clamp(data.voicemailMaxSeconds, 15, 600, 120),
     record: truthy(data.record),
@@ -310,7 +311,9 @@ const liveOn = (ruleId, serverId) => (onServer.get(`${ruleId}:${serverId}`) || n
 // call records once a day (so a restart does not reset the caps), then
 // counted as calls are answered.
 const capCache = new Map();                       // ruleId -> { day, dayCount, monthCount }
-const RING_UNLIMITED_S = 300;                     // "0 = until answered", with a safety ceiling
+// How long a Fastlane server rings before the call moves on to the next one
+// (or to voicemail). Blank or 0 on a row means this.
+const FASTLANE_RING_S = 40;
 
 function capCounts(rule) {
   const calls = require('./calls');
@@ -357,7 +360,7 @@ function fastlaneNext(rule, servers, tried) {
     .sort((a, b) => a.priority - b.priority || load(a) - load(b)
       || (c.dayCount[a.serverId] || 0) - (c.dayCount[b.serverId] || 0))[0];
   return { ...servers[pick.serverId], serverId: pick.serverId, role: 'fastlane',
-    ringSeconds: pick.ringSeconds || RING_UNLIMITED_S };
+    ringSeconds: pick.ringSeconds || FASTLANE_RING_S };
 }
 
 /** Per-server usage for the Routes page: live, today, this month, and why blocked. */

@@ -475,8 +475,9 @@ publishes:
 A trunk can be inbound-only: leave SIP host and username blank and fill in
 just the sources. Calls from anywhere else are refused before they reach a rule.
 
-**Firewall:** UDP 5060 and the RTP range (`rtp.conf`, 10000–20000 by default)
-must be open from the provider.
+**Firewall:** UDP 5060 from the provider and the RTP range (`rtp.conf`,
+10000–20000 by default) must be open. Settings → Firewall lists exactly which
+rules are missing for your trunks and opens them.
 
 **3. Add the number** on the Inbound tab:
 
@@ -499,6 +500,35 @@ the second.
 rule*, shows calls that reached the server but matched nothing, with exactly
 what the carrier sent. If a call never appears there at all, PJSIP did not match
 the provider: check the inbound sources, and `asterisk -rx "pjsip show identifies"`.
+
+## Firewall (Settings → Firewall)
+
+Manages the server's ufw firewall from the UI: turn it on or off, see the rules
+in order, add allow/block rules by IP or CIDR range and port, delete rules.
+
+**What this server needs open** is worked out from your own setup: SIP
+(5060/udp) from each trunk's host and inbound sources (hostnames resolved to
+their current IPs), the RTP range for call audio, SSH and the UI. Missing ones
+can be opened one by one or all at once. Tick *Keep trunk SIP sources open
+automatically* and every trunk save, plus a check every six hours, adds whatever
+is missing. Use that for SignalWire, whose addresses change. It only ever adds.
+
+**Lockout protection.** The page will not let you cut off your own access:
+
+- Turning the firewall on first allows SSH (the port in sshd_config) and the
+  port you reach the UI on (443 and 80 behind nginx, the app port otherwise),
+  unless a rule for them already exists. An IP-restricted SSH rule is left as
+  it is, not widened.
+- A block rule that would hit SSH or the UI, from anywhere or from your own
+  address, is refused.
+- Deleting the last rule that keeps SSH or the UI open for you is refused.
+- Deletes check that the rule is still the one you were looking at.
+
+Block rules go to the top of the list, because ufw stops at the first match.
+Anything refused here can still be done from a root shell with `ufw`.
+
+If ufw is not installed: `apt install ufw`. Vultr's cloud firewall (control
+panel) is separate; if one is attached, it must allow the same ports.
 
 ## Backup server and voicemail on a transfer
 

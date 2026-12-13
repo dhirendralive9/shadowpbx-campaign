@@ -27,6 +27,9 @@ const DEFAULTS = {
     maxGreetings: 2,
     waitSeconds: 8,
   },
+  // Firewall preferences. autoTrunks: keep every trunk's SIP sources open in
+  // ufw (after a trunk save and every six hours, never removing anything).
+  firewall: { autoTrunks: false },
   meta: { updatedAt: null, version: 2 },
 };
 
@@ -76,8 +79,16 @@ function load() {
     ivr: { ...DEFAULTS.ivr, ...(raw.ivr || {}) },
     trunks: raw.trunks || [],
     servers: raw.servers || [],
+    firewall: { ...DEFAULTS.firewall, ...(raw.firewall || {}) },
     meta: { ...DEFAULTS.meta, ...(raw.meta || {}) },
   };
+}
+
+function saveFirewallPrefs(data) {
+  const s = load();
+  s.firewall = { ...s.firewall, autoTrunks: truthy(Array.isArray(data.autoTrunks)
+    ? data.autoTrunks[data.autoTrunks.length - 1] : data.autoTrunks) };
+  return persist(s);
 }
 
 function persist(s) {
@@ -340,5 +351,5 @@ module.exports = {
   load, persist, validate, activeTrunk, activeServer,
   saveTrunk, deleteTrunk, setActiveTrunk,
   saveServer, deleteServer, setActiveServer, regenerateRoute,
-  saveIvr, DEFAULTS, FILE, newId, sourcesOf, PROVIDERS,
+  saveIvr, saveFirewallPrefs, DEFAULTS, FILE, newId, sourcesOf, PROVIDERS,
 };

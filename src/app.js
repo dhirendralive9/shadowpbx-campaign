@@ -24,6 +24,7 @@ const calls = require('./services/calls');
 const agents = require('./services/agents');
 const inbound = require('./services/inbound');
 const voicemail = require('./services/voicemail');
+const firewall = require('./services/firewall');
 
 // swagger-client (inside ari-client) throws from a callback when ARI cannot be
 // read, which no promise can catch. Losing the whole UI -- and every login
@@ -546,9 +547,16 @@ app.post('/trunks/save', auth, async (req, res) => {
   const saved = (s.trunks || []).find((t) => t.name === (req.body.name || '').trim())
     || (s.trunks || [])[s.trunks.length - 1];
   const warn = trunkWarnings(saved);
+  // Keep the provider's SIP sources open, if that was asked for.
+  let fw = '';
+  if (s.firewall && s.firewall.autoTrunks) {
+    const f = await firewall.applySuggestions(s, fwCtx(req), 'SIP').catch((e) => ({ error: e.message }));
+    if (f.added && f.added.length) fw = ` Firewall: ${f.message}`;
+    if (f.error) fw += ` Firewall: ${f.error}`;
+  }
   res.redirect(back('/trunks', {
     ok: true,
-    message: 'Trunk saved. PJSIP reloaded.' + (warn.length ? ` Check: ${warn.join('; ')}.` : ''),
+    message: 'Trunk saved. PJSIP reloaded.' + (warn.length ? ` Check: ${warn.join('; ')}.` : '') + fw,
   }));
 });
 app.post('/trunks/:id/activate', auth, async (req, res) => {
@@ -705,6 +713,53 @@ app.get('/recordings/:day/:id', auth, (req, res) => {
   res.type('audio/wav');
   if (req.query.download) res.attachment(`call-${day}-${id}.wav`);
   res.sendFile(p);
+});
+
+// ----------------------------------------------------------- settings
+/**
+ * What the firewall must never close for the person using this page: SSH, and
+ * the port their browser came in on -- 443/80 behind nginx, the app port when
+ * the UI is reached directly. req.ip is the real client address once
+ * TRUST_PROXY is set (it is, behind nginx), which lets a deny rule aimed at
+ * your own address be caught too.
+ */
+function fwCtx(req) {
+  const viaProxy = !!process.env.TRUST_PROXY || /^127\./.test(process.env.HOST || '');
+  return { adminIp: req ? String(req.ip || '').replace(/^::ffff:/, '') : '', viaProxy, appPort: PORT };
+}
+
+app.get('/settings', auth, (req, res) => res.redirect('/settings/firewall'));
+
+app.get('/settings/firewall', auth, async (req, res) => {
+  const ctx = fwCtx(req);
+  const st = await firewall.status();
+  const s = store.load();
+  res.render('settings-firewall', base(req, {
+    active: 'settings', sub: 'firewall',
+    fw: st, ctx,
+    protectedPorts: firewall.protectedPorts(ctx),
+    suggested: st.installed ? await firewall.suggestions(s, ctx, st.rules) : [],
+    autoTrunks: !!(s.firewall && s.firewall.autoTrunks),
+  }));
+});
+app.post('/settings/firewall/rules', auth, async (req, res) =>
+  res.redirect(back('/settings/firewall', await firewall.addRule(req.body, fwCtx(req)))));
+app.post('/settings/firewall/rules/delete', auth, async (req, res) =>
+  res.redirect(back('/settings/firewall', await firewall.deleteRule(req.body.num, req.body.text, fwCtx(req)))));
+app.post('/settings/firewall/enable', auth, async (req, res) =>
+  res.redirect(back('/settings/firewall', await firewall.enable(fwCtx(req)))));
+app.post('/settings/firewall/disable', auth, async (req, res) =>
+  res.redirect(back('/settings/firewall', await firewall.disable())));
+app.post('/settings/firewall/apply-suggested', auth, async (req, res) => {
+  const group = ['SIP', 'Audio', 'Access'].includes(req.body.group) ? req.body.group : '';
+  const r = await firewall.applySuggestions(store.load(), fwCtx(req), group);
+  res.redirect(back('/settings/firewall', r.failed && r.failed.length && !r.added.length
+    ? { ok: false, error: r.error } : { ok: true, message: r.message + (r.error ? ' ' + r.error : '') }));
+});
+app.post('/settings/firewall/auto', auth, (req, res) => {
+  const s = store.saveFirewallPrefs(req.body);
+  res.redirect(back('/settings/firewall', { ok: true, message: s.firewall.autoTrunks
+    ? 'Trunk SIP sources will be kept open automatically.' : 'Automatic trunk rules turned off.' }));
 });
 
 // ---------------------------------------------------------------- ivr
@@ -988,6 +1043,13 @@ setInterval(() => {
   const s = store.load();
   const named = (s.trunks || []).some((t) => store.sourcesOf(t.matchIps).some((x) => /[a-z]/i.test(x) && !x.includes(':')));
   if (named) asterisk.applySettings(s).catch(() => {});
+  // A hostname's addresses change (that is why it was re-resolved above); keep
+  // the firewall in step, if asked. Adds only -- nothing is ever removed here.
+  if (s.firewall && s.firewall.autoTrunks) {
+    firewall.applySuggestions(s, fwCtx(null), 'SIP')
+      .then((r) => { if (r.added.length) console.log(`firewall: ${r.message}`); })
+      .catch(() => {});
+  }
 }, 6 * 60 * 60 * 1000).unref();
 
 // HOST=127.0.0.1 keeps the UI off the public interface entirely, for when it

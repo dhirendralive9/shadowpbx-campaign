@@ -1,0 +1,157 @@
+<%- include('head', { title: 'Settings — Firewall', active: 'settings' }) %>
+<%- include('flash') %>
+<%
+function ruleLabel(port, proto){ return port ? port + (proto && proto !== 'any' ? '/' + proto : '') : 'all ports'; }
+function fromLabel(f){ return !f || f === 'any' ? 'anywhere' : f; }
+var missing = suggested.filter(function(s){ return !s.error && !s.present; });
+var groups = ['Access', 'SIP', 'Audio'];
+%>
+<div class="section">
+  <div class="sec-head"><div class="sec-title">Settings</div>
+    <div style="display:flex;gap:6px">
+      <a class="btn btn-sm <%= sub === 'firewall' ? 'btn-primary' : '' %>" href="/settings/firewall">Firewall</a>
+    </div></div>
+
+  <div class="card" style="margin-bottom:14px">
+    <% if (!fw.installed) { %>
+      <div class="alert alert-warn">ufw is not installed on this server. Install it from a shell:
+        <span class="mono">apt install ufw</span>, then reload this page.</div>
+    <% } else { %>
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap">
+        <div>
+          <div class="form-label">Firewall (ufw)
+            <span class="pill <%= fw.active ? 'p-ok' : 'p-gray' %>"><%= fw.active ? 'active' : 'off' %></span></div>
+          <div class="muted" style="font-size:12px;line-height:1.6">
+            <% if (fw.defaults) { %>Default: <span class="mono"><%= fw.defaults %></span><br><% } %>
+            Always kept open for you:
+            <% protectedPorts.forEach(function(p, i){ %><span class="mono"><%= p.port %>/<%= p.proto %></span> (<%= p.why %>)<%= i < protectedPorts.length - 1 ? ', ' : '' %><% }) %>.
+            The page refuses changes that would close them.
+            <% if (fw.error) { %><br><span style="color:var(--red,#e74c3c)"><%= fw.error %></span><% } %>
+          </div>
+        </div>
+        <div>
+          <% if (fw.active) { %>
+            <form class="inline-form" method="post" action="/settings/firewall/disable"
+                  onsubmit="return confirm('Turn the firewall off? Every port on this server becomes reachable from the internet until you turn it back on.')">
+              <button class="btn btn-danger" type="submit">Turn off</button></form>
+          <% } else { %>
+            <form class="inline-form" method="post" action="/settings/firewall/enable"
+                  onsubmit="return confirm('Turn the firewall on? SSH and this page\'s port are allowed first. Check the suggested rules below so calls keep working — anything not allowed is blocked.')">
+              <button class="btn btn-primary" type="submit">Turn on</button></form>
+          <% } %>
+        </div>
+      </div>
+      <div class="muted" style="font-size:11px;margin-top:10px">Vultr also has a separate cloud firewall in its
+        control panel. If one is attached to this server, it must allow the same ports.</div>
+    <% } %>
+  </div>
+</div>
+
+<% if (fw.installed) { %>
+<div class="section">
+  <div class="sec-head"><div class="sec-title">What this server needs open</div>
+    <% if (missing.length) { %>
+      <form class="inline-form" method="post" action="/settings/firewall/apply-suggested">
+        <button class="btn btn-sm btn-primary" type="submit">Open all <%= missing.length %> missing</button></form>
+    <% } %></div>
+  <div class="card">
+    <div class="muted" style="font-size:12px;margin-bottom:10px">Worked out from your trunks: SIP (5060/udp) from each
+      provider's host and inbound sources — hostnames resolved to their current addresses — plus call audio,
+      SSH and this page.</div>
+    <table class="tbl"><thead><tr><th>For</th><th>Rule</th><th>Status</th><th></th></tr></thead><tbody>
+    <% groups.forEach(function(g){ suggested.filter(function(s){ return s.group === g; }).forEach(function(s){ %>
+      <tr>
+        <td><span class="muted" style="font-size:10px"><%= g %></span><br><%= s.label %>
+          <% if (s.note) { %><div class="muted" style="font-size:10px"><%= s.note %></div><% } %></td>
+        <td class="mono"><%= s.error ? '—' : 'allow ' + ruleLabel(s.port, s.proto) + ' from ' + fromLabel(s.from) %></td>
+        <td><% if (s.error) { %><span class="pill p-bad"><%= s.error %></span>
+          <% } else if (s.present) { %><span class="pill p-ok">open</span>
+          <% } else { %><span class="pill p-warn">missing</span><% } %></td>
+        <td style="text-align:right"><% if (!s.error && !s.present) { %>
+          <form class="inline-form" method="post" action="/settings/firewall/rules">
+            <input type="hidden" name="action" value="allow"><input type="hidden" name="from" value="<%= s.from %>">
+            <input type="hidden" name="port" value="<%= s.port %>"><input type="hidden" name="proto" value="<%= s.proto %>">
+            <input type="hidden" name="comment" value="<%= s.comment %>">
+            <button class="btn btn-sm" type="submit">Open</button></form><% } %></td>
+      </tr>
+    <% }); }); %>
+    </tbody></table>
+    <form method="post" action="/settings/firewall/auto" style="margin-top:12px">
+      <input type="hidden" name="autoTrunks" value="false">
+      <label style="display:flex;gap:8px;align-items:center;font-size:12px">
+        <input type="checkbox" name="autoTrunks" value="true" <%= autoTrunks ? 'checked' : '' %> onchange="this.form.submit()">
+        Keep trunk SIP sources open automatically</label>
+      <div class="muted" style="font-size:11px;margin-top:4px">After every trunk save and every six hours, add any
+        missing SIP rule for your trunks — needed for providers like SignalWire whose addresses change.
+        It only ever adds; removing a provider's rules is up to you.</div>
+    </form>
+  </div>
+</div>
+
+<div class="section">
+  <div class="sec-head"><div class="sec-title">Rules</div>
+    <span class="muted" style="font-size:11px">In order — the first rule that matches decides</span></div>
+  <div class="card">
+    <% if (!fw.active) { %>
+      <div class="empty">The firewall is off, so no rules are in force. Rules you add now apply when it is turned on.</div>
+    <% } else if (!fw.rules.length) { %>
+      <div class="empty">No rules — everything inbound is handled by the default policy.</div>
+    <% } else { %>
+    <table class="tbl"><thead><tr><th>#</th><th>Port</th><th>Action</th><th>From</th><th>Note</th><th></th></tr></thead><tbody>
+    <% fw.rules.forEach(function(r){
+         var guards = protectedPorts.filter(function(p){
+           if (r.action === 'deny' || r.action === 'reject') return false;
+           if (r.proto !== 'any' && r.proto !== p.proto) return false;
+           if (!r.port) return true;
+           var a = r.port.split(':').map(Number); return +p.port >= a[0] && +p.port <= (a[1] || a[0]); }); %>
+      <tr>
+        <td class="mono"><%= r.num %></td>
+        <td class="mono"><%= r.port ? ruleLabel(r.port, r.proto) : r.to %><%= r.v6 ? ' (v6)' : '' %></td>
+        <td><span class="pill <%= r.action === 'allow' ? 'p-ok' : (r.action === 'limit' ? 'p-warn' : 'p-bad') %>"><%= r.action %><%= r.direction !== 'in' ? ' ' + r.direction : '' %></span></td>
+        <td class="mono"><%= r.from %></td>
+        <td class="muted" style="font-size:11px"><%= r.comment %>
+          <% if (guards.length) { %><span class="pill p-gray" title="Deleting it is refused if it is the only rule keeping this open">keeps <%= guards.map(function(g){ return g.why; }).join(', ') %> open</span><% } %></td>
+        <td style="text-align:right">
+          <form class="inline-form" method="post" action="/settings/firewall/rules/delete"
+                onsubmit="return confirm(<%= JSON.stringify('Delete rule ' + r.num + ': ' + r.text + '?') %>)">
+            <input type="hidden" name="num" value="<%= r.num %>"><input type="hidden" name="text" value="<%= r.text %>">
+            <button class="btn btn-sm btn-danger" type="submit">Delete</button></form></td>
+      </tr>
+    <% }) %>
+    </tbody></table>
+    <% } %>
+  </div>
+</div>
+
+<div class="section">
+  <div class="sec-head"><div class="sec-title">Add a rule</div></div>
+  <div class="card">
+    <form method="post" action="/settings/firewall/rules">
+      <div class="grid-3">
+        <div class="form-group"><label class="form-label">Action</label>
+          <select class="form-select" name="action">
+            <option value="allow">Allow</option>
+            <option value="deny">Block (deny)</option>
+          </select>
+          <span class="muted" style="font-size:11px">A block goes to the top of the list, so it beats any allow.</span></div>
+        <div class="form-group"><label class="form-label">From</label>
+          <input class="form-input mono" name="from" placeholder="anywhere, or 54.172.60.0/30">
+          <span class="muted" style="font-size:11px">An IP address or CIDR range. Blank means anywhere.</span></div>
+        <div class="form-group"><label class="form-label">Port</label>
+          <input class="form-input mono" name="port" placeholder="5060, or 10000:20000">
+          <span class="muted" style="font-size:11px">One port or a range. Blank means every port.</span></div>
+        <div class="form-group"><label class="form-label">Protocol</label>
+          <select class="form-select" name="proto">
+            <option value="udp">UDP — SIP and call audio</option>
+            <option value="tcp">TCP — web, SSH</option>
+            <option value="any">Both</option>
+          </select></div>
+        <div class="form-group" style="grid-column:span 2"><label class="form-label">Note <span class="muted">(optional)</span></label>
+          <input class="form-input" name="comment" maxlength="60" placeholder="Twilio Virginia"></div>
+      </div>
+      <button class="btn btn-primary" type="submit">Add rule</button>
+    </form>
+  </div>
+</div>
+<% } %>
+<%- include('foot') %>
